@@ -14,5 +14,3 @@ schema_cache/
 # Microsoft Analysis Services client DLLs: not ours to publish; the build downloads them from NuGet
 lib/
 
-# update check cache (written next to the source when run from source)
-update_check.json

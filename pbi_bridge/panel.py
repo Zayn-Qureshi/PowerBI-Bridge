@@ -46,17 +46,14 @@ class Api:
                 "frozen": bool(getattr(sys, "frozen", False))}
 
     @_safe
-    def check_update(self, force: bool = False):
+    def check_update(self):
         from . import update
-        return update.check(force=bool(force))
+        return update.check()
 
     @_safe
-    def open_release(self):
+    def open_release(self, url: str = ""):
         from . import update
-        u = update.cached() or {}
-        url = u.get("url") or update.RELEASES
-        if not url.startswith(update.RELEASES.rsplit("/", 1)[0] + "/"):
-            url = update.RELEASES
+        url = url if update.own_page(url) else update.RELEASES
         os.startfile(url)   # the project's own GitHub page, in the default browser
         return url
 

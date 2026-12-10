@@ -86,14 +86,15 @@ async function overview(m){
   m.innerHTML=`<h1>Overview</h1><p class="sub">Connects AI apps (Claude, Codex, Antigravity, Cursor, VS Code, ...) to Power BI Desktop on this PC.</p>
   <div id="inst"></div><div id="upd"></div>
   <div class="grid" id="stats">${loading("Checking this PC...")}</div>
-  <div class="row"><button class="btn primary" id="addall">Add to all apps found</button><button class="btn" id="rd">Open the guide</button></div>`;
+  <div class="row"><button class="btn primary" id="addall">Add to all apps found</button><button class="btn" id="rd">Open the guide</button><button class="btn" id="cu">Check for updates</button></div>`;
   $("#rd").onclick=()=>call("open_readme");
-  call("check_update",false).then(u=>{if(!u.newer)return;
+  $("#cu").onclick=async e=>{const b=e.currentTarget;busy(b,1);try{const u=await call("check_update");
+    if(u.error){toast(u.error,true);return}
+    if(!u.newer){$("#upd").innerHTML="";toast(`You have the latest version (${u.current}).`);return}
     $("#upd").innerHTML=`<div class="card row" style="margin-bottom:18px;border-color:#E9C93A;background:#FFFBEA">
       <div><b>PowerBI-Bridge ${esc(u.latest)} is available.</b><div class="muted small">You have ${esc(u.current)}. Download the zip from the release page and run Install (Claude Desktop: the .mcpb), then restart your AI apps. Your settings, backups and reports are kept.</div></div>
       <span class="spacer"></span><button class="btn primary" id="dl">Open download page</button></div>`;
-    $("#dl").onclick=()=>call("open_release");
-    $("#ver").innerHTML="Version "+esc(u.current)+"<br><b>"+esc(u.latest)+" available</b>"}).catch(()=>{});
+    $("#dl").onclick=()=>call("open_release",u.url)}finally{busy(b,0)}};
   call("install_state").then(st=>{if(!st.canInstall||st.installed)return;
     $("#inst").innerHTML=`<div class="card row" style="margin-bottom:18px;border-color:#E9C93A;background:#FFFBEA">
       <div><b>PowerBI-Bridge is not installed on this PC yet.</b><div class="muted small">Installs it for your user (no admin rights) and adds it to every AI app found (Claude, Codex, Antigravity, Cursor, VS Code, ...). Adds Start menu and desktop shortcuts and an entry in Settings &gt; Apps.</div></div>

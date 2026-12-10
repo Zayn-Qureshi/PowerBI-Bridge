@@ -107,7 +107,7 @@ Windows SmartScreen or antivirus may warn about the unsigned exe on first start;
 | `pbi_bridge/server.py` | Core tools: connection, model edits, report edits, Desktop open/save/close/reload, undo timeline |
 | `pbi_bridge/extra.py` | Desktop helpers, custom visuals, saved state, screenshots and interaction, formatting, model helpers, review |
 | `pbi_bridge/datacheck.py` | `check_report(action='data')`: every visual's numbers vs the model and the screen |
-| `pbi_bridge/update.py` | Update check against the latest GitHub release (cached for a day) |
+| `pbi_bridge/update.py` | Check for updates: the latest GitHub release vs this version |
 | `pbi_bridge/register.py`, `panel.py`, `panel_ui.py` | Adding it to AI apps, install/uninstall, the control panel |
 | `pbi_bridge/perf.py` | `performance_audit`, animation measuring and the animation lint |
 | `pbi_bridge/design.py` | Design checks for `review_report`, `auto_layout` templates, `edit_report` |
@@ -120,8 +120,8 @@ Windows SmartScreen or antivirus may warn about the unsigned exe on first start;
 
 ## New in 1.1.0
 
-- **Update check:** a newer release shows up in the control panel (with a button to the download page), in `doctor`
-  and in `status()`. See [Updates](#updates).
+- **Check for updates** button in the control panel: says whether a newer release is on GitHub and opens its
+  download page. See [Updates](#updates).
 
 ## What's in 1.0.0
 
@@ -213,12 +213,11 @@ A wrong or missing argument returns `[BAD_ARGUMENTS]` with what that action take
 
 ## Updates
 
-PowerBI-Bridge checks GitHub for a newer release at most once a day: one request to `api.github.com` for this
-project's latest release, carrying nothing about you or your PC. A newer version shows up in the control panel
-(with a button to the download page), in `doctor` and in `status()`. Nothing is downloaded or installed
-automatically. To update: download the new zip and run Install (Claude Desktop: the `.mcpb`), then restart your AI
-apps; settings, backups and reports are kept. Offline, the check stays quiet. Turn it off with the environment
-variable `PBI_BRIDGE_NO_UPDATE_CHECK=1`.
+In the control panel, click **Check for updates** on the Overview page. It asks GitHub for this project's latest
+release (one request to `api.github.com`, carrying nothing about you or your PC) and, if there is a newer version,
+shows a button to its download page. Nothing is checked automatically, and nothing is downloaded or installed for
+you. To update: download the new zip and run Install (Claude Desktop: the `.mcpb`), then restart your AI apps;
+settings, backups and reports are kept.
 
 ## License
 

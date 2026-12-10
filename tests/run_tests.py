@@ -331,36 +331,28 @@ def t_new(tmp: Path, copy: Path):
     return f"{len(tl)} timeline points"
 
 
-@test("update check: version compare, cache, offline, turned off (no network used)")
+@test("check for updates: version compare, newer / latest / offline (no network used)")
 def t_update(tmp: Path):
-    import pbi_bridge.server  # noqa: F401
     from pbi_bridge import update as u
-    keep = (u.CACHE, u._fetch, u.__version__, os.environ.get("PBI_BRIDGE_NO_UPDATE_CHECK"))
-    os.environ.pop("PBI_BRIDGE_NO_UPDATE_CHECK", None)
-    u.CACHE = tmp / "update_check.json"
+    keep = (u._fetch, u.__version__)
     try:
         assert u.version_tuple("v1.10.0") > u.version_tuple("1.9.9") and u.version_tuple("2.0-beta") == (2, 0, 0)
-        calls = []
-        u._fetch = lambda timeout: calls.append(1) or u._result("1.2.0", u.RELEASES + "/tag/v1.2.0")
-        u.__version__ = "1.0.0"
+        u._fetch = lambda timeout: {"tag_name": "v1.2.0", "html_url": u.RELEASES + "/tag/v1.2.0"}
+        u.__version__ = "1.1.0"
         r = u.check()
-        assert r["newer"] and r["latest"] == "1.2.0" and len(calls) == 1, r
-        assert u.check()["newer"] and len(calls) == 1, "second call must use the cache"
-        assert "1.2.0 is available" in (u.notice() or "")
+        assert r["newer"] and r["latest"] == "1.2.0" and u.own_page(r["url"]), r
         u.__version__ = "1.2.0"
-        assert not u.check()["newer"] and len(calls) == 2, "a new version re-checks"
+        assert not u.check()["newer"]
+        u._fetch = lambda timeout: {"tag_name": "v9.0.0", "html_url": "https://example.com/elsewhere"}
+        assert u.check()["url"] == u.RELEASES, "only the project's own page is ever opened"
+
         def offline(timeout):
             raise OSError("no network")
         u._fetch = offline
-        r = u.check(force=True)
-        assert r["error"] and r["latest"] == "1.2.0" and not r["newer"], r   # last known answer kept, no exception
-        os.environ["PBI_BRIDGE_NO_UPDATE_CHECK"] = "1"
-        assert u.check().get("disabled") and u.notice() is None
+        r = u.check()
+        assert r["error"].startswith("Could not reach GitHub") and not r["newer"], r
     finally:
-        u.CACHE, u._fetch, u.__version__, old = keep
-        os.environ.pop("PBI_BRIDGE_NO_UPDATE_CHECK", None)
-        if old is not None:
-            os.environ["PBI_BRIDGE_NO_UPDATE_CHECK"] = old
+        u._fetch, u.__version__ = keep
 
 
 def main() -> int:
