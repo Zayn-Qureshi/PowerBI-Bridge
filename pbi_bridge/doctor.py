@@ -153,6 +153,20 @@ def _project_check(project) -> dict:
     return _check("Project", OK, f"{p.pbip} (PBIR format)")
 
 
+def _update_check() -> dict:
+    from . import update
+    u = update.check()
+    if u.get("disabled"):
+        return _check("Updates", OK, "update check turned off (PBI_BRIDGE_NO_UPDATE_CHECK)")
+    if u.get("newer"):
+        return _check("Updates", WARN, f"{u['latest']} is available (this is {u['current']}): {u['url']}",
+                      "Download PowerBI-Bridge-<version>-windows.zip from that page and run Install "
+                      "(or the .mcpb for Claude Desktop), then restart your AI apps.")
+    if u.get("latest"):
+        return _check("Updates", OK, f"{u['current']} is the latest version")
+    return _check("Updates", OK, f"{u['current']}; could not check for a newer version ({u.get('error', 'no answer')})")
+
+
 def run(project=None, instances: Optional[list[dict]] = None, quick: bool = False) -> dict:
     checks = []
     checks.append(_check("Windows", OK if sys.platform == "win32" else FAIL, sys.platform,
@@ -244,6 +258,7 @@ def run(project=None, instances: Optional[list[dict]] = None, quick: bool = Fals
                    "pbiviz": "Run: npm i -g powerbi-visuals-tools",
                    "git": "Install Git from git-scm.com."}[cmd]
             checks.append(_check(f"{name} (optional, {why})", OK if v else WARN, v or "not found", fix))
+    checks.append(_update_check())
     worst = FAIL if any(c["status"] == FAIL for c in checks) else WARN if any(c["status"] == WARN for c in checks) else OK
     from .tools import modernize   # fixes name the current tools
     checks = [{**c, "detail": modernize(c.get("detail")), "fix": modernize(c.get("fix"))} for c in checks]

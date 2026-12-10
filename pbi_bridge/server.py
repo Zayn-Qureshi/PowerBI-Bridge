@@ -367,11 +367,16 @@ def status() -> dict:
             if st["currentFilePath"].lower().endswith(".pbix"):
                 item["note"] = desktop.PBIX_GUIDE
         reports.append(item)
-    return {
+    out = {
         "openReports": reports,
         "connectedTo": S.conn.label if S.conn else None,
         "project": str(S.project.pbip) if S.project else None,
     }
+    from . import update
+    update.refresh_in_background()   # never waits for the network: the notice comes from the last check
+    if update.notice():
+        out["update"] = update.notice()
+    return out
 
 
 @mcp.tool()

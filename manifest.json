@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "powerbi-bridge",
   "display_name": "PowerBI-Bridge",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Lets Claude control Power BI Desktop: live model, DAX, Power Query, report pages and visuals.",
   "long_description": "Model work (tables, measures, relationships, Power Query, RLS, DAX queries) runs live against the report open in Power BI Desktop. Report work (pages, visuals, slicers, filters, formatting) edits .pbip/PBIR project files with automatic backups. Desktop control: open, save, close, refresh, screenshots. Free Power BI Desktop; Windows only.",
   "author": {

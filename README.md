@@ -107,6 +107,7 @@ Windows SmartScreen or antivirus may warn about the unsigned exe on first start;
 | `pbi_bridge/server.py` | Core tools: connection, model edits, report edits, Desktop open/save/close/reload, undo timeline |
 | `pbi_bridge/extra.py` | Desktop helpers, custom visuals, saved state, screenshots and interaction, formatting, model helpers, review |
 | `pbi_bridge/datacheck.py` | `check_report(action='data')`: every visual's numbers vs the model and the screen |
+| `pbi_bridge/update.py` | Update check against the latest GitHub release (cached for a day) |
 | `pbi_bridge/register.py`, `panel.py`, `panel_ui.py` | Adding it to AI apps, install/uninstall, the control panel |
 | `pbi_bridge/perf.py` | `performance_audit`, animation measuring and the animation lint |
 | `pbi_bridge/design.py` | Design checks for `review_report`, `auto_layout` templates, `edit_report` |
@@ -116,6 +117,11 @@ Windows SmartScreen or antivirus may warn about the unsigned exe on first start;
 | `pbi_bridge/tom.py` | Live model: connection, model edits, TMSL (`"database": "current"` allowed), refresh, cache clearing |
 | `pbi_bridge/report.py` | PBIR report files: pages, visuals, filters, backups, validation |
 | `pbi_bridge/desktop.py` | Desktop window: find/open/save/close, popups, canvas location, window capture (PrintWindow), clicks |
+
+## New in 1.1.0
+
+- **Update check:** a newer release shows up in the control panel (with a button to the download page), in `doctor`
+  and in `status()`. See [Updates](#updates).
 
 ## What's in 1.0.0
 
@@ -204,6 +210,15 @@ A wrong or missing argument returns `[BAD_ARGUMENTS]` with what that action take
 | A git repository above the project folder | `git_commit_project` only commits where the repository root is the project folder |
 | Large models: slow queries, memory | Row caps and query timeouts in the live-model tools |
 | Desktop Bridge turned off by policy, or an older Desktop | Report edits fall back to close, edit, reopen; `doctor` says so |
+
+## Updates
+
+PowerBI-Bridge checks GitHub for a newer release at most once a day: one request to `api.github.com` for this
+project's latest release, carrying nothing about you or your PC. A newer version shows up in the control panel
+(with a button to the download page), in `doctor` and in `status()`. Nothing is downloaded or installed
+automatically. To update: download the new zip and run Install (Claude Desktop: the `.mcpb`), then restart your AI
+apps; settings, backups and reports are kept. Offline, the check stays quiet. Turn it off with the environment
+variable `PBI_BRIDGE_NO_UPDATE_CHECK=1`.
 
 ## License
 

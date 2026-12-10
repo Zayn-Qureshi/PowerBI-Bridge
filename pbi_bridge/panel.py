@@ -46,6 +46,21 @@ class Api:
                 "frozen": bool(getattr(sys, "frozen", False))}
 
     @_safe
+    def check_update(self, force: bool = False):
+        from . import update
+        return update.check(force=bool(force))
+
+    @_safe
+    def open_release(self):
+        from . import update
+        u = update.cached() or {}
+        url = u.get("url") or update.RELEASES
+        if not url.startswith(update.RELEASES.rsplit("/", 1)[0] + "/"):
+            url = update.RELEASES
+        os.startfile(url)   # the project's own GitHub page, in the default browser
+        return url
+
+    @_safe
     def install_state(self):
         """Is this copy the installed one? If not, is an up-to-date copy installed?"""
         from .register import INSTALL_DIR, _build_stamp
