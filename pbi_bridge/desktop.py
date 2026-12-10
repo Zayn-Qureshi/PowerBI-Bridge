@@ -1,0 +1,1204 @@
+"""Power BI Desktop process control: find open reports, open/close/save, refresh, screenshots."""
+from __future__ import annotations
+
+import io
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Optional
+
+TITLE_SUFFIX = " - Power BI Desktop"
+IS_WIN = sys.platform == "win32"
+
+
+class DesktopError(Exception):
+    pass
+
+
+if IS_WIN:
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    # real pixel coordinates for screenshots on scaled displays
+    try:
+        ctypes.WinDLL("shcore").SetProcessDpiAwareness(2)
+    except Exception:
+        pass
+
+    _EnumProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _windows(pids: set[int]) -> list[tuple[int, int, str]]:
+        found = []
+
+        def cb(hwnd, _lp):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value in pids:
+                n = user32.GetWindowTextLengthW(hwnd)
+                if n:
+                    buf = ctypes.create_unicode_buffer(n + 1)
+                    user32.GetWindowTextW(hwnd, buf, n + 1)
+                    found.append((int(hwnd), pid.value, buf.value))
+            return True
+
+        user32.EnumWindows(_EnumProc(cb), 0)
+        return found
+
+
+# Desktop's buttons are found by label. Non-English Desktop uses translated labels, so each English label
+# also matches its common translations (de, fr, es, it, pt, nl).
+LABELS: dict[str, tuple[str, ...]] = {
+    "home": ("start", "accueil", "inicio", "página inicial", "pagina iniziale", "home"),
+    "refresh": ("aktualisieren", "actualiser", "actualizar", "aggiorna", "atualizar", "vernieuwen"),
+    "save": ("speichern", "enregistrer", "guardar", "salva", "salvar", "opslaan"),
+    "don't save": ("nicht speichern", "ne pas enregistrer", "no guardar", "non salvare", "não salvar", "niet opslaan",
+                   "don’t save"),
+    "publish": ("veröffentlichen", "publier", "publicar", "pubblica", "publiceren"),
+    "ok": ("ok",),
+    "close": ("schließen", "fermer", "cerrar", "chiudi", "fechar", "sluiten"),
+    "not now": ("nicht jetzt", "pas maintenant", "ahora no", "non ora", "agora não", "niet nu"),
+}
+
+
+def labels(name: str) -> set[str]:
+    n = name.strip().lower()
+    return {n, n.replace("'", "’"), *LABELS.get(n, ())}
+
+
+def label_match(element, name: str) -> bool:
+    """True when the element's text or AutomationId is this label (in English or a known translation)."""
+    want = labels(name)
+    try:
+        if element.window_text().strip().lower() in want:
+            return True
+        aid = (element.element_info.automation_id or "").strip().lower()
+        return bool(aid) and aid.replace("button", "").replace("_", " ").strip() in want
+    except Exception:
+        return False
+
+
+def _require_win():
+    if not IS_WIN:
+        raise DesktopError("Power BI Desktop control needs Windows.")
+
+
+def list_instances() -> list[dict]:
+    """Every running Power BI Desktop with its report name, window and Analysis Services port."""
+    _require_win()
+    import psutil
+
+    out = []
+    for proc in psutil.process_iter(["name", "pid"]):
+        if (proc.info["name"] or "").lower() != "pbidesktop.exe":
+            continue
+        port = None
+        engine_pid = None
+        try:
+            for child in proc.children(recursive=True):
+                if (child.name() or "").lower() == "msmdsrv.exe":
+                    engine_pid = child.pid
+                    try:
+                        conns = (child.net_connections(kind="tcp") if hasattr(child, "net_connections")
+                                 else child.connections(kind="tcp"))
+                    except (psutil.AccessDenied, psutil.NoSuchProcess):
+                        conns = []
+                    for c in conns:
+                        if c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.ip in ("127.0.0.1", "::1", "0.0.0.0", "::"):
+                            port = c.laddr.port
+                            break
+        except (psutil.AccessDenied, psutil.NoSuchProcess):
+            pass
+        if port is None and engine_pid is not None:
+            port = _port_from_files(engine_pid)
+        wins = _windows({proc.pid})
+        main = _pick_main(wins)
+        title = main[2] if main else ""
+        out.append({
+            "report": title[:-len(TITLE_SUFFIX)] if title.endswith(TITLE_SUFFIX) else (title or "(starting)"),
+            "port": port, "pid": proc.pid, "hwnd": main[0] if main else None, "title": title,
+        })
+    return out
+
+
+def _port_from_files(engine_pid: int) -> Optional[int]:
+    """Fallback: msmdsrv.port.txt in the AS workspace folder of that engine."""
+    import psutil
+
+    try:
+        cmd = " ".join(psutil.Process(engine_pid).cmdline())
+    except (psutil.AccessDenied, psutil.NoSuchProcess):
+        cmd = ""
+    roots = [Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "Power BI Desktop" / "AnalysisServicesWorkspaces",
+             Path.home() / "Microsoft" / "Power BI Desktop Store App" / "AnalysisServicesWorkspaces"]
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for ws in root.iterdir():
+            pf = ws / "Data" / "msmdsrv.port.txt"
+            if pf.is_file() and (not cmd or ws.name in cmd):
+                try:
+                    return int(pf.read_bytes().decode("utf-16-le", errors="ignore").strip("\x00﻿ \r\n"))
+                except ValueError:
+                    pass
+    return None
+
+
+def find_instance(report: Optional[str] = None) -> dict:
+    inst = list_instances()
+    if not inst:
+        raise DesktopError("Power BI Desktop is not running. Use open_report to open a .pbip file.")
+    if report is None:
+        if len(inst) == 1:
+            return inst[0]
+        raise DesktopError(f"Several reports are open: {[i['report'] for i in inst]}. Say which one.")
+    for i in inst:
+        if i["report"].lower() == report.lower() or (report.isdigit() and i["port"] == int(report)):
+            return i
+    for i in inst:
+        if report.lower() in i["report"].lower():
+            return i
+    raise DesktopError(f"No open report matches {report!r}. Open: {[i['report'] for i in inst]}")
+
+
+def is_open(report_name: str) -> bool:
+    if not IS_WIN:
+        return False
+    try:
+        return any(i["report"].lower() == report_name.lower() for i in list_instances())
+    except Exception:
+        return False
+
+
+def _work_area(hwnd: int) -> tuple[int, int, int, int]:
+    """Work area (no taskbar) of the monitor nearest to the window."""
+    class MONITORINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+    user32.MonitorFromWindow.restype = wintypes.HANDLE
+    mon = user32.MonitorFromWindow(hwnd, 2)   # MONITOR_DEFAULTTONEAREST
+    mi = MONITORINFO()
+    mi.cbSize = ctypes.sizeof(MONITORINFO)
+    user32.GetMonitorInfoW(mon, ctypes.byref(mi))
+    w = mi.rcWork
+    return w.left, w.top, w.right, w.bottom
+
+
+# ---------------------------------------------------------------- Desktop Bridge (Microsoft's local API)
+# Power BI Desktop (mid-2026 and later) listens on a named pipe per window: JSON-RPC 2.0 framed like LSP
+# (Content-Length header). It can reload the open project's files from disk without closing Desktop.
+# Options > Security > "Desktop Bridge" (on by default); an admin policy can turn it off.
+
+class BridgeUnavailable(DesktopError):
+    pass
+
+
+def bridge_pipe(pid: int) -> str:
+    return rf"\\.\pipe\pbi-desktop-bridge-{pid}"
+
+
+def bridge_available(pid: int) -> bool:
+    if not IS_WIN or not pid:
+        return False
+    try:
+        return f"pbi-desktop-bridge-{pid}" in os.listdir("\\\\.\\pipe\\")
+    except OSError:
+        return False
+
+
+def bridge_call(pid: int, method: str, params: Optional[dict] = None, timeout: float = 120.0) -> dict:
+    """One JSON-RPC call to Desktop's bridge pipe. Retries while the pipe is busy or Desktop is still loading."""
+    import json
+    import re
+    import threading
+
+    if not bridge_available(pid):
+        raise BridgeUnavailable("This Power BI Desktop has no bridge pipe (older version, or turned off in "
+                                "Options > Security > Desktop Bridge).")
+    deadline = time.time() + timeout
+    body = json.dumps({"jsonrpc": "2.0", "id": int(time.time() * 1000) % 10**9, "method": method,
+                       "params": params or {}}).encode()
+    while True:
+        f = None
+        while f is None:
+            try:
+                f = open(bridge_pipe(pid), "r+b", buffering=0)
+            except OSError as e:
+                if getattr(e, "winerror", 0) not in (231, 2) or time.time() > deadline:   # 231 busy, 2 gone/restarting
+                    raise DesktopError(f"Desktop bridge pipe: {e}") from e
+                time.sleep(0.2)
+        box: dict = {}
+
+        def talk():
+            try:
+                with f:
+                    f.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+                    buf = b""
+                    while True:
+                        chunk = f.read(1 << 20)
+                        if not chunk:
+                            break
+                        buf += chunk
+                        if b"\r\n\r\n" in buf:
+                            hdr, rest = buf.split(b"\r\n\r\n", 1)
+                            n = int(re.search(rb"Content-Length:\s*(\d+)", hdr, re.I).group(1))
+                            if len(rest) >= n:
+                                box["r"] = json.loads(rest[:n])
+                                return
+            except Exception as e:   # noqa: BLE001
+                box["e"] = e
+
+        th = threading.Thread(target=talk, daemon=True)
+        th.start()
+        th.join(max(1.0, deadline - time.time()))
+        if th.is_alive():
+            raise DesktopError(f"Desktop bridge did not answer {method} within {timeout:.0f}s.")
+        if "e" in box:
+            raise DesktopError(f"Desktop bridge {method}: {box['e']}")
+        r = box.get("r") or {}
+        err = r.get("error")
+        busy = err and (err.get("code") == -32502 or (err.get("data") or {}).get("reason") == "HostNotReady")
+        if busy and time.time() < deadline:   # only 'still loading' is worth waiting for; real errors return at once
+            time.sleep(min(5.0, ((err.get("data") or {}).get("retryAfterMs") or 1000) / 1000))
+            continue
+        if err:
+            raise DesktopError(f"Desktop bridge {method} failed: {err.get('message')} "
+                               f"{((err.get('data') or {}).get('message') or '')[:200]}")
+        return r.get("result") or {}
+
+
+def app_state(pid: int) -> Optional[dict]:
+    """{currentFilePath, hasUnsavedChanges} from the bridge, or None without one. hasUnsavedChanges misses
+    changes made through the model engine (new measures etc.), so never treat False as 'nothing to lose'."""
+    try:
+        return bridge_call(pid, "application.state.get/v1", timeout=20)
+    except DesktopError:
+        return None
+
+
+# ---------------------------------------------------------------- keeping the user's window in front
+
+FOCUS_LOG: list = []   # (time, event) of the last focus-guard actions, for tests and doctor
+_USER_WIN: dict = {}   # Desktop pid -> (the user's window, input tick when the last guard ended)
+
+
+def _focus_log(event: str) -> None:
+    FOCUS_LOG.append((round(time.time(), 2), event))
+    del FOCUS_LOG[:-200]
+
+
+class keep_user_focus:
+    """While active, if Power BI Desktop (pid) takes the foreground from the window the user was in, hand it back.
+    Never fights the user: if they click or type into Power BI themselves, it stops. If Windows refuses to hand the
+    focus back, Power BI is minimized for a moment (that activates the user's window) and restored behind it."""
+
+    def __init__(self, pid: int, hwnd: Optional[int] = None, user_win: Optional[int] = None):
+        self.pid, self.hwnd, self.user_win = pid, hwnd, user_win
+        self._stop = False
+        self._thread = None
+        self.returned = 0
+
+    def _pid_of(self, h) -> int:
+        p = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(h, ctypes.byref(p))
+        return p.value
+
+    @staticmethod
+    def _user_chose() -> bool:
+        """A mouse button or Alt/Win held right now: Power BI came to the front because the user clicked it (window
+        or taskbar) or switched to it. Anything else is Power BI taking the focus by itself."""
+        ks = user32.GetAsyncKeyState
+        return any(ks(vk) & 0x8000 for vk in (0x01, 0x02, 0x12, 0x5B, 0x5C))
+
+    @staticmethod
+    def _last_input_tick() -> int:
+        class LASTINPUTINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+        li = LASTINPUTINFO(ctypes.sizeof(LASTINPUTINFO), 0)
+        user32.GetLastInputInfo(ctypes.byref(li))
+        return li.dwTime
+
+    def _give_back(self, user_win: int) -> bool:
+        """Never waits on Power BI (it can be busy for many seconds while loading): no thread attaching, async moves."""
+        ok = bool(user32.SetForegroundWindow(user_win))
+        if not ok or self._pid_of(user32.GetForegroundWindow()) == self.pid:
+            user32.SwitchToThisWindow(user_win, True)
+            time.sleep(0.08)
+            ok = self._pid_of(user32.GetForegroundWindow()) != self.pid
+        if ok and self.hwnd:
+            user32.SetWindowPos(self.hwnd, 1, 0, 0, 0, 0, 0x0013 | 0x4000)   # bottom, no activation, async
+        return ok
+
+    def _step_aside(self, fg: int) -> bool:
+        """Minimize the Power BI window in front (Windows then activates the window below it, normally the user's),
+        then show it again without activating it, at the bottom of the stack."""
+        target = self.hwnd if (self.hwnd and user32.IsWindow(self.hwnd)) else fg
+        user32.ShowWindowAsync(target, 6)   # SW_MINIMIZE
+        time.sleep(0.3)
+        user32.ShowWindowAsync(target, 4)   # SW_SHOWNOACTIVATE (a minimized window does not render)
+        user32.SetWindowPos(target, 1, 0, 0, 0, 0, 0x0013 | 0x4000)
+        time.sleep(0.1)
+        return self._pid_of(user32.GetForegroundWindow()) != self.pid
+
+    def _run(self):
+        try:
+            _focus_log(f"guard on (pid {self.pid})")
+            self._watch()
+        except Exception as e:   # noqa: BLE001
+            _focus_log(f"guard error: {type(e).__name__}: {e}")
+        finally:
+            _focus_log(f"guard off (pid {self.pid})")
+
+    def _watch(self):
+        user_win = self.user_win or user32.GetForegroundWindow()
+        if user_win and self._pid_of(user_win) == self.pid:
+            # Power BI is already in front. If the bridge put it there (no keyboard/mouse input since the last step
+            # ended), the user's window is still the one to protect; otherwise the user chose Power BI.
+            rec = _USER_WIN.get(self.pid)
+            if rec and user32.IsWindow(rec[0]) and self._last_input_tick() == rec[1]:
+                user_win = rec[0]
+                _focus_log("Power BI was left in front by the bridge: giving focus back")
+            else:
+                _focus_log("user is in Power BI itself: nothing to protect")
+                return
+        if not user_win:
+            return
+        failures = 0
+        prev = user32.GetForegroundWindow()
+        while not self._stop:
+            h = user32.GetForegroundWindow()
+            if h and self._pid_of(h) == self.pid:
+                if h != prev and failures == 0 and self._user_chose():
+                    _focus_log("user switched to Power BI: guard off")
+                    self.user_win = user_win
+                    return
+                if user32.IsWindow(user_win) and self._give_back(user_win):
+                    failures = 0
+                    self.returned += 1
+                    _focus_log("gave focus back")
+                else:
+                    failures += 1
+                    if failures in (5, 20, 60) and self._step_aside(h):
+                        failures = 0
+                        self.returned += 1
+                        _focus_log("stepped aside (minimize/restore)")
+                    time.sleep(0.1 if failures < 20 else 1.0)
+            elif h and self._pid_of(h) != self.pid:
+                user_win = h   # follow the user's own switching
+            prev = h
+            time.sleep(0.03)
+        self.user_win = user_win
+
+    def __enter__(self):
+        if IS_WIN and self.pid and not os.environ.get("PBI_BRIDGE_NO_FOCUS_GUARD"):
+            import threading
+            if not self.user_win:
+                self.user_win = user32.GetForegroundWindow()
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        time.sleep(0.3)   # a late activation right at the end of the step
+        self._stop = True
+        if self._thread:
+            self._thread.join(2.0)
+            if self.user_win and self._pid_of(self.user_win) != self.pid:
+                _USER_WIN[self.pid] = (self.user_win, self._last_input_tick())
+            # one last check: Power BI must not be left in front of the user's window
+            h = user32.GetForegroundWindow()
+            uw = self.user_win
+            if (h and self._pid_of(h) == self.pid and uw and user32.IsWindow(uw) and self._pid_of(uw) != self.pid
+                    and not self._user_chose()):
+                if not self._give_back(uw):
+                    self._step_aside(h)
+                _focus_log("gave focus back at the end")
+        return False
+
+
+def _show_without_focus(hwnd: int) -> None:
+    """Make sure the window renders (not minimized) at a sensible size, without bringing it to the front."""
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, 4)   # SW_SHOWNOACTIVATE
+        time.sleep(0.5)
+    left, top, right, bottom = _work_area(hwnd)
+    r = wintypes.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(r))
+    small = (r.right - r.left) < (right - left) * 0.7 or (r.bottom - r.top) < (bottom - top) * 0.7
+    off = r.left < left - 20 or r.top < top - 20 or r.right > right + 20 or r.bottom > bottom + 20
+    if not user32.IsZoomed(hwnd) and (small or off):
+        user32.SetWindowPos(hwnd, 0, left, top, right - left, bottom - top, 0x0004 | 0x0010)   # NOZORDER|NOACTIVATE
+        time.sleep(0.4)
+
+
+def _focus(hwnd: int) -> None:
+    user32.ShowWindow(hwnd, 9)   # SW_RESTORE
+    # A restored window can sit half off-screen (e.g. after a monitor change); pull it back first.
+    left, top, right, bottom = _work_area(hwnd)
+    r = wintypes.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(r))
+    if r.left < left - 20 or r.top < top - 20 or r.right > right + 20 or r.bottom > bottom + 20:
+        user32.SetWindowPos(hwnd, 0, left, top, right - left, bottom - top, 0x0004 | 0x0040)  # NOZORDER|SHOWWINDOW
+    user32.ShowWindow(hwnd, 3)   # SW_MAXIMIZE
+    # Windows only lets the foreground app hand over focus; an Alt tap gets around that.
+    user32.keybd_event(0x12, 0, 0, 0)
+    user32.SetForegroundWindow(hwnd)
+    user32.keybd_event(0x12, 0, 2, 0)
+    time.sleep(0.6)
+    if not user32.IsZoomed(hwnd):   # maximize refused: size it to the work area instead
+        user32.SetWindowPos(hwnd, 0, left, top, right - left, bottom - top, 0x0004 | 0x0040)
+        time.sleep(0.3)
+
+
+def _pbidesktop_exe() -> Optional[str]:
+    """PBIDesktop.exe of the MSI install (the Store version is started through the file association instead)."""
+    cands = [Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Microsoft Power BI Desktop" / "bin" / "PBIDesktop.exe"]
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\PBIDesktop.exe") as k:
+            cands.insert(0, Path(winreg.QueryValue(k, None)))
+    except OSError:
+        pass
+    return next((str(c) for c in cands if c.is_file()), None)
+
+
+def _launch(p: Path) -> None:
+    """Start Desktop for this file without taking the foreground, outside this program's job (so it stays open
+    when the AI app restarts the bridge)."""
+    import subprocess
+    exe = _pbidesktop_exe()
+    if not exe:
+        os.startfile(str(p))
+        return
+    si = subprocess.STARTUPINFO()
+    si.dwFlags = subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = 4   # SW_SHOWNOACTIVATE
+    kw = dict(startupinfo=si, cwd=str(Path.home()), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+              stderr=subprocess.DEVNULL, close_fds=True)
+    for flags in (0x01000000 | 0x00000200, 0x00000200):   # CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP
+        try:
+            subprocess.Popen([exe, str(p)], creationflags=flags, **kw)
+            return
+        except OSError:
+            continue
+    os.startfile(str(p))
+
+
+def open_report(pbip: str, timeout: int = 300) -> dict:
+    """Open a report in Desktop behind the user's windows and wait until its canvas shows visuals."""
+    _require_win()
+    p = Path(pbip)
+    if not p.is_file():
+        raise DesktopError(f"File not found: {p}")
+    if p.suffix.lower() == ".pbix":
+        raise DesktopError(PBIX_GUIDE)
+    name = p.stem
+    already = {i["pid"] for i in list_instances()}
+    user_win = user32.GetForegroundWindow()   # the window to keep in front while Desktop starts
+    _launch(p)
+    deadline = time.time() + timeout
+    guard = None
+    try:
+        while time.time() < deadline:
+            time.sleep(0.5 if guard is None else 1)
+            for i in list_instances():
+                if guard is None and i["pid"] not in already:
+                    # guard from the first moment: the splash screen is what grabs the foreground
+                    guard = keep_user_focus(i["pid"], i["hwnd"], user_win=user_win).__enter__()
+                if i["report"].lower() == name.lower() and i["port"] and i["hwnd"]:
+                    if guard is not None:
+                        guard.hwnd = i["hwnd"]
+                    _show_without_focus(i["hwnd"])
+                    # ready when the report canvas has visual containers (instead of a fixed pause)
+                    ready_by = min(deadline, time.time() + 45)
+                    while time.time() < ready_by:
+                        try:
+                            if canvas(i["report"]).get("visuals"):
+                                break
+                        except Exception:
+                            pass
+                        time.sleep(1)
+                    i["bridge"] = bridge_available(i["pid"])
+                    return i
+    finally:
+        if guard:
+            guard.__exit__(None, None, None)
+    raise DesktopError(f"Timed out waiting for {name} to open in Power BI Desktop ({timeout}s).")
+
+
+PBIX_GUIDE = ("This is a .pbix file. Report tools edit Power BI Project files. In Power BI Desktop: "
+              "1) File > Options > Preview features: tick 'Power BI Project (.pbip) save option' and 'Store reports "
+              "using enhanced metadata format (PBIR)' if they are listed; 2) File > Save as > Save as type 'Power BI "
+              "project files (*.pbip)'. Then use the .pbip file. Model and DAX tools work on a .pbix as it is.")
+
+
+def _project_mtime(folder: Path) -> float:
+    """Newest modified time of the project's definition files (what a Desktop save writes)."""
+    newest = 0.0
+    for sub in list(folder.glob("*.Report")) + list(folder.glob("*.SemanticModel")):
+        for f in sub.rglob("*"):
+            if any(part.startswith(".bridge") for part in f.parts):
+                continue
+            try:
+                if f.is_file():
+                    newest = max(newest, f.stat().st_mtime)
+            except OSError:
+                continue
+    return newest
+
+
+def _title_save_button(hwnd: int):
+    """The window's own (title-bar) Save button: the visible one. Desktop also has hidden Save buttons that do
+    nothing when invoked."""
+    from pywinauto import Desktop
+    w = Desktop(backend="uia").window(handle=hwnd)
+    top = w.rectangle().top
+    for b in w.descendants(control_type="Button"):
+        try:
+            r = b.rectangle()
+            if label_match(b, "save") and r.width() > 0 and r.top < top + 70 and b.is_visible():
+                return b
+        except Exception:
+            continue
+    return None
+
+
+def save(report: Optional[str] = None, project_dir: Optional[str] = None, timeout: float = 30.0) -> dict:
+    """Save in Desktop and confirm it: the project files must get newer on disk. Presses the title-bar Save button
+    (no keyboard, no focus); falls back to Ctrl+S with focus. Raises SAVE_FAILED when nothing was written and
+    Desktop still reports unsaved changes."""
+    _require_win()
+    inst = find_instance(report)
+    if not inst["hwnd"]:
+        raise DesktopError("Window not found.")
+    pid, hwnd = inst["pid"], inst["hwnd"]
+    st = app_state(pid)
+    folder = Path(st["currentFilePath"]).parent if st and st.get("currentFilePath") else (Path(project_dir) if project_dir else None)
+    if st and str(st.get("currentFilePath") or "").lower().endswith(".pbix"):
+        folder = None
+    before = _project_mtime(folder) if folder else 0.0
+
+    def written(wait: float) -> bool:
+        end = time.time() + wait
+        while time.time() < end:
+            time.sleep(0.5)
+            _dismiss_dialogs(pid, prefer=("Save", "OK"), wait=0.1)
+            if folder and _project_mtime(folder) > before:
+                time.sleep(1.0)   # let Desktop finish writing every file
+                return True
+        return False
+
+    method = None
+    with keep_user_focus(pid, hwnd):
+        btn = _title_save_button(hwnd)
+        if btn is not None:
+            try:
+                btn.invoke()
+                method = "save button"
+            except Exception:
+                method = None
+        ok = written(timeout) if (method and folder) else False
+    if not ok:
+        if not folder and method:
+            time.sleep(4)
+            return {**inst, "saved": True, "verified": False, "method": method,
+                    "note": "Saved with the Save button; could not confirm on disk (no project folder known)."}
+        from pywinauto import keyboard
+        _focus(hwnd)
+        keyboard.send_keys("^s")
+        method = "Ctrl+S"
+        ok = written(timeout) if folder else (time.sleep(4) or False)
+    if ok:
+        return {**inst, "saved": True, "verified": True, "method": method}
+    st2 = app_state(pid)
+    if st2 is not None and st2.get("hasUnsavedChanges") is False:
+        # Desktop writes nothing when nothing changed
+        return {**inst, "saved": True, "verified": False, "method": method, "note": "Desktop had nothing to save."}
+    if not folder:
+        return {**inst, "saved": True, "verified": False, "method": method}
+    raise DesktopError(f"SAVE_FAILED: Power BI Desktop did not write {inst['report']} to disk. A dialog may be "
+                       f"waiting: {[w['title'] or w.get('buttons') for w in list_windows(str(inst['port'])) if not w['main']]}. "
+                       "Answer it in Desktop, then save again.")
+
+
+def reload_files(report: Optional[str] = None, model: bool = False, wait_canvas: float = 45.0) -> dict:
+    """Load the project's files again in the open Desktop, without closing it (Desktop Bridge).
+    model=False reloads the report only and keeps unsaved model changes; model=True also re-applies the model
+    definition from disk and DROPS unsaved model changes."""
+    inst = find_instance(report)
+    t = time.time()
+    with keep_user_focus(inst["pid"], inst["hwnd"]):
+        bridge_call(inst["pid"], "file.reload/v1", {"reloadModelDefinition": bool(model)}, timeout=180)
+        app_state(inst["pid"])   # returns once Desktop accepts operations again
+        end = time.time() + wait_canvas
+        ready = False
+        while time.time() < end:
+            try:
+                if canvas(inst["report"]).get("visuals"):
+                    ready = True
+                    break
+            except Exception:
+                pass
+            time.sleep(0.7)
+    return {"reloaded": inst["report"], "model": bool(model), "seconds": round(time.time() - t, 1), "canvasReady": ready}
+
+
+def _is_chrome_button(window, button) -> bool:
+    """True for the main window's own title-bar buttons (quick-access Save, Close X, ...), which a dialog
+    handler must never click: they look like dialog buttons by name."""
+    # by position only: a real save prompt's Save button may share the AutomationId 'save', but sits lower down
+    try:
+        return button.rectangle().top < window.rectangle().top + 70
+    except Exception:
+        return False
+
+
+def _invoke_title_close(hwnd: int) -> bool:
+    """Press the window's own Close (X) button. Desktop sometimes ignores WM_CLOSE but always honours this."""
+    from pywinauto import Desktop
+    try:
+        w = Desktop(backend="uia").window(handle=hwnd)
+        top = w.rectangle().top
+        for b in w.descendants(control_type="Button"):
+            r = b.rectangle()
+            if label_match(b, "close") and r.top < top + 70 and r.width() > 0:
+                b.invoke()
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _pick_main(wins: list) -> Optional[tuple]:
+    """The report window among a Desktop process's windows: title ending ' - Power BI Desktop' (older versions),
+    else the largest one (dialogs are smaller than the main window)."""
+    if not wins:
+        return None
+    w = next((w for w in wins if w[2].endswith(TITLE_SUFFIX)), None)
+    if w:
+        return w
+
+    def area(w):
+        r = wintypes.RECT()
+        user32.GetWindowRect(w[0], ctypes.byref(r))
+        return (r.right - r.left) * (r.bottom - r.top)
+    return max(wins, key=area)
+
+
+def main_window(pid: int) -> Optional[int]:
+    w = _pick_main(_windows({pid}))
+    return w[0] if w else None
+
+
+def _press(button) -> None:
+    """Press a button through UI Automation (no mouse); real click only if that is refused."""
+    try:
+        button.invoke()
+    except Exception:
+        button.click_input()
+
+
+def _dismiss_dialogs(pid: int, prefer: tuple[str, ...], wait: float = 3.0) -> Optional[str]:
+    """Press the first matching button in any Power BI dialog (e.g. 'Save', "Don't save")."""
+    from pywinauto import Desktop
+
+    deadline = time.time() + wait
+    main = main_window(pid)
+    while True:
+        try:
+            for w in Desktop(backend="uia").windows(process=pid):
+                # in the main window only buttons inside a dialog (a nested Window) count: never the ribbon, title
+                # bar or report canvas
+                areas = [w] if w.handle != main else w.descendants(control_type="Window")
+                for name in prefer:
+                    try:
+                        btns = [b for a in areas for b in a.descendants(control_type="Button")
+                                if label_match(b, name) and not _is_chrome_button(w, b)]
+                    except Exception:
+                        btns = []
+                    if not btns:
+                        continue
+                    _press(btns[0])
+                    return name
+        except Exception:
+            pass
+        if time.time() >= deadline:
+            return None
+        time.sleep(0.5)
+
+
+def close_report(report: Optional[str] = None, save_first: bool = True, timeout: int = 90, force: bool = False) -> dict:
+    """Close Desktop. save_first saves and CONFIRMS the save before closing (a failed save stops the close, so
+    nothing is lost). save_first=False refuses when Desktop reports unsaved changes, unless force=True."""
+    _require_win()
+    import psutil
+
+    inst = find_instance(report)
+    if not inst["hwnd"]:
+        raise DesktopError(f"{inst['report']} has no window yet (still starting?).")
+    saved = None
+    if save_first:
+        saved = save(inst["report"])
+    elif not force:
+        st = app_state(inst["pid"])
+        if st and st.get("hasUnsavedChanges"):
+            raise DesktopError(f"UNSAVED_CHANGES: {inst['report']} has unsaved changes. Close with save_first=True, "
+                               "or force=True to throw them away.")
+    prefer = ("Save",) if save_first else ("Don't save", "Don't Save")
+    with keep_user_focus(inst["pid"], inst["hwnd"]):
+        user32.PostMessageW(inst["hwnd"], 0x0010, 0, 0)   # WM_CLOSE
+        clicked = _dismiss_dialogs(inst["pid"], prefer=prefer, wait=6)
+        if psutil.pid_exists(inst["pid"]) and not clicked:
+            # WM_CLOSE is sometimes ignored (e.g. after a save from the Quick Access bar): press the X button instead
+            if _invoke_title_close(inst["hwnd"]):
+                clicked = _dismiss_dialogs(inst["pid"], prefer=prefer, wait=6)
+        deadline = time.time() + timeout
+        next_check = time.time() + 5
+        while time.time() < deadline:
+            if not psutil.pid_exists(inst["pid"]):
+                return {"closed": inst["report"], "saved": bool(saved), "saveVerified": bool(saved and saved.get("verified")),
+                        "dialog": clicked}
+            if time.time() > next_check:   # a late "save changes?" prompt
+                clicked = _dismiss_dialogs(inst["pid"], prefer=prefer, wait=1) or clicked
+                next_check = time.time() + 5
+            time.sleep(1)
+    if force:
+        try:
+            psutil.Process(inst["pid"]).kill()
+        except psutil.NoSuchProcess:
+            pass
+        return {"closed": inst["report"], "saved": bool(saved), "dialog": clicked, "forced": True}
+    try:
+        waiting = [f"{w['title'] or 'dialog'} {w.get('buttons', [])}" for w in list_windows(str(inst["port"])) if not w["main"]]
+    except Exception:
+        waiting = []
+    raise DesktopError(f"{inst['report']} did not close within {timeout}s. Dialogs open: {waiting or 'none found'}. "
+                       "Answer it in Desktop, or call close_report(force=True).")
+
+
+POPUP_BUTTONS = ("Close", "Not now", "Maybe later", "Skip", "Got it", "Dismiss", "No thanks", "Remind me later")
+
+
+def dismiss_popups(report: Optional[str] = None) -> list[str]:
+    """Close sign-in / what's-new / Copilot prompts: any extra window of the process with a harmless button.
+    Never touches a window that offers Save / Don't save."""
+    _require_win()
+    from pywinauto import Desktop
+
+    inst = find_instance(report)
+    clicked = []
+    for w in Desktop(backend="uia").windows(process=inst["pid"]):
+        try:
+            if w.handle == inst["hwnd"]:
+                continue
+            btns = w.descendants(control_type="Button")
+            names = [b.window_text().strip() for b in btns]
+            if any(n.lower() in labels("save") | labels("don't save") for n in names):
+                continue
+            for want in POPUP_BUTTONS:
+                hit = [b for b in btns if label_match(b, want)]
+                if hit:
+                    _press(hit[0])
+                    clicked.append(f"{w.window_text() or 'popup'}: {want}")
+                    time.sleep(0.5)
+                    break
+        except Exception:
+            continue
+    return clicked
+
+
+def list_windows(report: Optional[str] = None) -> list[dict]:
+    """Every window of the Power BI Desktop process with its title, buttons and the first lines of text.
+    Shows dialogs hidden behind the main window (sign-in, privacy levels, file recovery, errors)."""
+    _require_win()
+    from pywinauto import Desktop
+
+    inst = find_instance(report)
+    out = []
+    for w in Desktop(backend="uia").windows(process=inst["pid"]):
+        try:
+            main = w.handle == inst["hwnd"]
+            item = {"title": w.window_text(), "main": main, "visible": bool(user32.IsWindowVisible(w.handle))}
+            if not main:
+                item["buttons"] = [b.window_text().strip() for b in w.descendants(control_type="Button") if b.window_text().strip()][:15]
+                item["text"] = [t.window_text().strip() for t in w.descendants(control_type="Text") if t.window_text().strip()][:8]
+            else:
+                # dialogs Desktop draws inside its own window (e.g. "apply changes" bar, error banners)
+                bars = []
+                for t in w.descendants(control_type="Text"):
+                    tx = (t.window_text() or "").strip()
+                    if any(k in tx.lower() for k in ("pending changes", "apply changes", "error", "couldn't", "credentials",
+                                                     "privacy", "sign in", "unable")):
+                        bars.append(tx[:200])
+                if bars:
+                    item["notices"] = bars[:8]
+            out.append(item)
+        except Exception:
+            continue
+    return out
+
+
+def cleanup_instances(close_untitled: bool = True) -> dict:
+    """Close blank 'Untitled' Desktop windows (without saving) and report duplicate windows of one report."""
+    _require_win()
+    inst = list_instances()
+    closed = []
+    if close_untitled:
+        for i in inst:
+            if i["report"].lower() == "untitled" and i["hwnd"]:
+                try:
+                    close_report(str(i["port"]) if i["port"] else i["report"], save_first=False, timeout=30, force=True)
+                    closed.append(i["pid"])
+                except DesktopError:
+                    pass
+    names = [i["report"].lower() for i in inst if i["pid"] not in closed]
+    dupes = sorted({n for n in names if names.count(n) > 1})
+    return {"closedUntitled": closed, "duplicates": dupes,
+            "open": [{"report": i["report"], "port": i["port"], "pid": i["pid"]} for i in list_instances()]}
+
+
+# ---------------------------------------------------------------- report canvas (screen coordinates)
+
+def _report_view(win, tries: int = 6):
+    """The WebView2 pane hosting the report canvas. UIA can return a partial tree right after the window
+    is focused or a page changes, so retry briefly."""
+    seen = []
+    for _ in range(tries):
+        try:
+            panes = [p for p in win.descendants(control_type="Pane")
+                     if "reportView.html" in (p.element_info.name or "")]
+        except Exception:
+            panes = []
+        best = [p for p in panes if (p.element_info.class_name or "") == "Chrome_WidgetWin_1"] or panes
+        for p in best:
+            try:
+                if any("visualContainerHost" in (g.element_info.class_name or "") for g in p.descendants(control_type="Group")):
+                    return p
+            except Exception:
+                continue
+        seen = [(p.element_info.class_name, (p.element_info.name or "")[:60]) for p in panes]
+        time.sleep(1.0)
+    raise DesktopError(f"Report view not found (is Desktop on Report view with a page showing?). Panes: {seen[:4]}")
+
+
+def canvas(report: Optional[str] = None, focus: bool = False) -> dict:
+    """Screen rectangle of the page canvas and of every visual container (physical pixels).
+    focus=True brings Desktop to the front (only for real mouse clicks/hovers); otherwise it stays where it is."""
+    _require_win()
+    from pywinauto import Desktop
+
+    inst = find_instance(report)
+    if focus:
+        _focus(inst["hwnd"])
+    else:
+        _show_without_focus(inst["hwnd"])
+    win = Desktop(backend="uia").window(handle=inst["hwnd"])
+    rv = _report_view(win)
+    host, visuals = None, []
+    for e in rv.descendants(control_type="Group"):
+        cls = e.element_info.class_name or ""
+        if host is None and "visualContainerHost" in cls:
+            host = e
+        elif cls.startswith("visualContainer ") or cls == "visualContainer":
+            r = e.rectangle()
+            visuals.append({"label": (e.element_info.name or "").strip(), "rect": (r.left, r.top, r.right, r.bottom), "element": e})
+    if host is None:
+        raise DesktopError("Page canvas not found (is a report page showing?).")
+    r = host.rectangle()
+    return {"inst": inst, "rv": rv, "host": (r.left, r.top, r.right, r.bottom), "visuals": visuals}
+
+
+def page_rect_to_screen(cv: dict, page_w: float, page_h: float, x: float, y: float, w: float, h: float) -> tuple[int, int, int, int]:
+    l, t, r, b = cv["host"]
+    sx, sy = (r - l) / page_w, (b - t) / page_h
+    return int(l + x * sx), int(t + y * sy), int(l + (x + w) * sx), int(t + (y + h) * sy)
+
+
+def match_container(cv: dict, rect: tuple[int, int, int, int]) -> Optional[dict]:
+    """Visual container whose screen rectangle best overlaps rect."""
+    def iou(a, b):
+        ix = max(0, min(a[2], b[2]) - max(a[0], b[0]))
+        iy = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+        inter = ix * iy
+        ua = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+        return inter / ua if ua else 0
+    best = max(cv["visuals"], key=lambda v: iou(v["rect"], rect), default=None)
+    return best if best and iou(best["rect"], rect) > 0.3 else None
+
+
+def goto_page(report: Optional[str], display_name: str) -> bool:
+    """Click the page tab with this name in Report view."""
+    _require_win()
+    from pywinauto import Desktop
+
+    inst = find_instance(report)
+    _show_without_focus(inst["hwnd"])
+    with keep_user_focus(inst["pid"], inst["hwnd"]):
+        rv = _report_view(Desktop(backend="uia").window(handle=inst["hwnd"]))
+        for ct in ("TabItem", "ListItem", "Button", "Text"):
+            for e in rv.descendants(control_type=ct):
+                if (e.element_info.name or "").strip().lower() != display_name.lower():
+                    continue
+                for how in ("select", "invoke"):
+                    try:
+                        getattr(e, how)()
+                        time.sleep(1.5)
+                        return True
+                    except Exception:
+                        continue
+                _focus(inst["hwnd"])   # last resort: a real click needs the window in front
+                e.click_input()
+                time.sleep(1.5)
+                return True
+    return False
+
+
+def capture_window(hwnd: int):
+    """Render the window itself (PrintWindow, PW_RENDERFULLCONTENT), so whatever is in front of it
+    on screen can never end up in the picture. Returns (PIL image, window rect)."""
+    from PIL import Image as PILImage
+    l, t, r, b = window_rect(hwnd)
+    w, h = r - l, b - t
+    gdi32 = ctypes.WinDLL("gdi32")
+    hdc_win = user32.GetWindowDC(hwnd)
+    hdc = gdi32.CreateCompatibleDC(hdc_win)
+    bmp = gdi32.CreateCompatibleBitmap(hdc_win, w, h)
+    old = gdi32.SelectObject(hdc, bmp)
+    try:
+        if not user32.PrintWindow(hwnd, hdc, 2):
+            raise DesktopError("PrintWindow failed")
+
+        class BITMAPINFOHEADER(ctypes.Structure):
+            _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG),
+                        ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+                        ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG), ("biYPelsPerMeter", wintypes.LONG),
+                        ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD)]
+        bi = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
+        buf = ctypes.create_string_buffer(w * h * 4)
+        gdi32.GetDIBits(hdc, bmp, 0, h, buf, ctypes.byref(bi), 0)
+        img = PILImage.frombuffer("RGB", (w, h), buf, "raw", "BGRX", 0, 1)
+    finally:
+        gdi32.SelectObject(hdc, old)
+        gdi32.DeleteObject(bmp)
+        gdi32.DeleteDC(hdc)
+        user32.ReleaseDC(hwnd, hdc_win)
+    return img, (l, t, r, b)
+
+
+def _grab(bbox, hwnd: int):
+    """Screen-coordinate bbox, taken from the window's own rendering (never from the screen)."""
+    img, (l, t, r, b) = capture_window(hwnd)
+    x0, y0 = max(bbox[0], l) - l, max(bbox[1], t) - t
+    x1, y1 = min(bbox[2], r) - l, min(bbox[3], b) - t
+    return img.crop((x0, y0, x1, y1))
+
+
+def _png(img, max_width: int) -> bytes:
+    if img.width > max_width:
+        img = img.resize((max_width, int(img.height * max_width / img.width)))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+def wait_stable(bbox, hwnd: int, timeout: float = 8.0, interval: float = 0.4):
+    """Grab until two frames in a row are (nearly) identical, so animations and loading spinners have settled."""
+    from PIL import ImageChops
+
+    prev = _grab(bbox, hwnd)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        time.sleep(interval)
+        cur = _grab(bbox, hwnd)
+        diff = ImageChops.difference(prev.convert("L").resize((240, 135)), cur.convert("L").resize((240, 135)))
+        if sum(1 for px in diff.getdata() if px > 12) < 8:
+            return cur, True
+        prev = cur
+    return prev, False
+
+
+def _changed_px(a, b, threshold: int = 12) -> int:
+    from PIL import ImageChops
+    return sum(1 for px in ImageChops.difference(a, b).getdata() if px > threshold)
+
+
+def wait_settled(bbox, hwnd: int, containers: list[dict], timeout: float = 10.0, interval: float = 0.25,
+                 grace: float = 2.5):
+    """Wait per visual: each container is watched on its own and counts as settled after two quiet frames in a row.
+    Returns as soon as all have settled. A visual that keeps moving while everything else has settled is not waited
+    for longer than `grace`: it is reported in stillMoving (an endless animation is a finding, not a reason to stall).
+    Returns (image of bbox, {'settled', 'seconds', 'stillMoving': [labels]})."""
+    t0 = time.time()
+    regions = []
+    for c in containers:
+        l, t, r, b = c["rect"]
+        x0, y0, x1, y1 = max(l, bbox[0]), max(t, bbox[1]), min(r, bbox[2]), min(b, bbox[3])
+        if x1 - x0 > 8 and y1 - y0 > 8:
+            regions.append({"label": (c.get("label") or "").split(" . ")[0][:60] or "(untitled visual)",
+                            "box": (x0 - bbox[0], y0 - bbox[1], x1 - bbox[0], y1 - bbox[1])})
+    if not regions:
+        img, ok = wait_stable(bbox, hwnd, timeout)
+        return img, {"settled": ok, "seconds": round(time.time() - t0, 1), "stillMoving": []}
+
+    def small(img, box):
+        w, h = box[2] - box[0], box[3] - box[1]
+        return img.crop(box).convert("L").resize((max(8, min(120, w // 4)), max(8, min(80, h // 4))))
+
+    prev = _grab(bbox, hwnd)
+    quiet = {i: 0 for i in range(len(regions))}
+    settled_at: dict[int, float] = {}
+    deadline = t0 + timeout
+    while time.time() < deadline:
+        time.sleep(interval)
+        cur = _grab(bbox, hwnd)
+        if cur.size != prev.size:
+            prev = cur
+            continue
+        for i, rg in enumerate(regions):
+            a, b = small(prev, rg["box"]), small(cur, rg["box"])
+            if _changed_px(a, b) <= max(2, a.width * a.height // 400):
+                quiet[i] += 1
+                if quiet[i] >= 2 and i not in settled_at:
+                    settled_at[i] = time.time()
+            else:
+                quiet[i] = 0
+                settled_at.pop(i, None)
+        prev = cur
+        moving = [i for i in range(len(regions)) if i not in settled_at]
+        if not moving:
+            return cur, {"settled": True, "seconds": round(time.time() - t0, 1), "stillMoving": []}
+        last_settle = max(settled_at.values(), default=t0)
+        if len(moving) < len(regions) and time.time() - max(last_settle, t0 + 1.0) > grace:
+            return cur, {"settled": False, "seconds": round(time.time() - t0, 1),
+                         "stillMoving": [regions[i]["label"] for i in moving]}
+    moving = [regions[i]["label"] for i in range(len(regions)) if i not in settled_at]
+    return prev, {"settled": not moving, "seconds": round(time.time() - t0, 1), "stillMoving": moving}
+
+
+def screenshot_canvas(cv: dict, max_width: int = 1600, timeout: float = 10.0) -> tuple[bytes, dict]:
+    """The page canvas, once every visual on it has settled (or the ones that never settle are known)."""
+    img, info = wait_settled(cv["host"], cv["inst"]["hwnd"], cv.get("visuals", []), timeout)
+    return _png(img, max_width), info
+
+
+def window_rect(hwnd: int) -> tuple[int, int, int, int]:
+    rect = wintypes.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(rect))
+    return rect.left, rect.top, rect.right, rect.bottom
+
+
+def screenshot_region(bbox, hwnd: int, max_width: int = 1600, stable: bool = True, timeout: float = 8.0) -> tuple[bytes, bool]:
+    if stable:
+        img, ok = wait_stable(bbox, hwnd, timeout)
+    else:
+        img, ok = _grab(bbox, hwnd), True
+    return _png(img, max_width), ok
+
+
+def record_gif(bbox, hwnd: int, path: Path, seconds: float = 4.0, fps: int = 8, max_width: int = 900) -> dict:
+    frames = []
+    step = 1.0 / max(1, fps)
+    end = time.time() + seconds
+    while time.time() < end:
+        t0 = time.time()
+        img = _grab(bbox, hwnd)
+        if img.width > max_width:
+            img = img.resize((max_width, int(img.height * max_width / img.width)))
+        frames.append(img.convert("P", palette=1, colors=128))   # 1 = ADAPTIVE
+        time.sleep(max(0.0, step - (time.time() - t0)))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    frames[0].save(path, save_all=True, append_images=frames[1:], duration=int(1000 / max(1, fps)), loop=0, optimize=True)
+    return {"gif": str(path), "frames": len(frames), "bytes": path.stat().st_size}
+
+
+def click_at(x: int, y: int, double: bool = False, right: bool = False) -> None:
+    from pywinauto import mouse
+    if right:
+        mouse.right_click(coords=(x, y))
+    elif double:
+        mouse.double_click(coords=(x, y))
+    else:
+        mouse.click(coords=(x, y))
+    time.sleep(0.8)
+
+
+def hover_at(x: int, y: int, seconds: float = 1.2) -> None:
+    from pywinauto import mouse
+    mouse.move(coords=(x - 3, y - 3))
+    mouse.move(coords=(x, y))
+    time.sleep(seconds)
+
+
+def click_text_in(element, text: str, ctrl: bool = False) -> bool:
+    """Click the descendant of a visual container whose accessible name is text (slicer items, buttons)."""
+    from pywinauto import keyboard
+    want = text.strip().lower()
+    cands = [e for e in element.descendants() if (e.element_info.name or "").strip().lower() == want]
+    if not cands:
+        cands = [e for e in element.descendants() if (e.element_info.name or "").strip().lower().startswith(want)]
+    if not cands:
+        return False
+    target = min(cands, key=lambda e: e.rectangle().width() * e.rectangle().height())
+    r = target.rectangle()
+    if ctrl:
+        keyboard.send_keys("{VK_CONTROL down}")
+    try:
+        click_at((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+    finally:
+        if ctrl:
+            keyboard.send_keys("{VK_CONTROL up}")
+    return True
+
+
+def click_ribbon(report: Optional[str], names: tuple[str, ...], tab: Optional[str] = "Home") -> str:
+    _require_win()
+
+    inst = find_instance(report)
+    _show_without_focus(inst["hwnd"])
+    with keep_user_focus(inst["pid"], inst["hwnd"]):
+        return _click_ribbon(inst, names, tab)
+
+
+def _click_ribbon(inst: dict, names: tuple[str, ...], tab: Optional[str]) -> str:
+    from pywinauto import Application
+    app = Application(backend="uia").connect(handle=inst["hwnd"])
+    win = app.window(handle=inst["hwnd"])
+    if tab:
+        try:
+            tabs = [t for t in win.descendants(control_type="TabItem") if label_match(t, tab)]
+            if tabs:
+                tabs[0].select() if hasattr(tabs[0], "select") else tabs[0].click_input()
+                time.sleep(0.8)
+        except Exception:
+            pass
+    for name in names:
+        try:
+            btns = [b for b in win.descendants(control_type="Button") if label_match(b, name)]
+        except Exception:
+            btns = []
+        if not btns:
+            continue
+        try:
+            btns[0].invoke()
+        except Exception:
+            _focus(inst["hwnd"])
+            btns[0].click_input()
+        return name
+    raise DesktopError(f"Could not find a {names[0]!r} button in Power BI Desktop.")
+
+
+def screenshot(report: Optional[str] = None, max_width: int = 1600) -> bytes:
+    _require_win()
+    inst = find_instance(report)
+    if not inst["hwnd"]:
+        raise DesktopError("Window not found.")
+    _show_without_focus(inst["hwnd"])
+    time.sleep(0.3)
+    img, _ = capture_window(inst["hwnd"])
+    if img.width > max_width:
+        img = img.resize((max_width, int(img.height * max_width / img.width)))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()

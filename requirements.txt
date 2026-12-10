@@ -1,0 +1,8 @@
+mcp==1.30.0
+pythonnet==3.2.1
+jsonschema==4.26.0
+pywinauto
+psutil
+pillow
+pyinstaller
+pywebview

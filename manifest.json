@@ -1,0 +1,140 @@
+{
+  "manifest_version": "0.3",
+  "name": "powerbi-bridge",
+  "display_name": "PowerBI-Bridge",
+  "version": "1.0.0",
+  "description": "Lets Claude control Power BI Desktop: live model, DAX, Power Query, report pages and visuals.",
+  "long_description": "Model work (tables, measures, relationships, Power Query, RLS, DAX queries) runs live against the report open in Power BI Desktop. Report work (pages, visuals, slicers, filters, formatting) edits .pbip/PBIR project files with automatic backups. Desktop control: open, save, close, refresh, screenshots. Free Power BI Desktop; Windows only.",
+  "author": {
+    "name": "Zayn Qureshi",
+    "url": "https://github.com/Zayn-Qureshi"
+  },
+  "server": {
+    "type": "binary",
+    "entry_point": "server/PowerBI-Bridge.exe",
+    "mcp_config": {
+      "command": "${__dirname}/server/PowerBI-Bridge.exe",
+      "args": [],
+      "env": {}
+    }
+  },
+  "tools": [
+    {
+      "name": "status",
+      "description": "Open Power BI Desktop reports, current connection and current project. Auto-connects if exactly one report is open."
+    },
+    {
+      "name": "connect",
+      "description": "Connect to an open report's model. report = name shown in the Desktop title bar (or its port). Omit if only one is open."
+    },
+    {
+      "name": "doctor",
+      "description": "Check this PC and the current setup (Power BI Desktop, .NET, engine libraries, open reports, UI language,"
+    },
+    {
+      "name": "describe_model",
+      "description": "Tables, columns, measures (with DAX), relationships, Power Query, roles and parameters of the live model."
+    },
+    {
+      "name": "run_dax_query",
+      "description": "Run a DAX query (EVALUATE ...) or DMV query against the live model and return the rows."
+    },
+    {
+      "name": "edit_report",
+      "description": "Make several report edits in one round, then validate and (optionally) screenshot a page."
+    },
+    {
+      "name": "performance_audit",
+      "description": "Why a report is slow or heavy, ranked, each with a fix:"
+    },
+    {
+      "name": "project",
+      "description": "Find Power BI projects (.pbip) on this PC and choose the one report tools work on."
+    },
+    {
+      "name": "desktop",
+      "description": "Control the Power BI Desktop window: open, close, save, reload, refresh data, go to a page, click a ribbon button, dismiss popups, close extra windows, publish."
+    },
+    {
+      "name": "screenshot",
+      "description": "See the open report: a page (default), one visual, the whole Desktop window, or an animated GIF."
+    },
+    {
+      "name": "interact",
+      "description": "Use the open report like a person: click a slicer item, hover a visual (tooltip), click a visual."
+    },
+    {
+      "name": "dax",
+      "description": "Check and measure DAX: validate an expression, run DAX tests, time a query, measure dependencies, slowest measures."
+    },
+    {
+      "name": "measure",
+      "description": "Create measures (live): a DAX measure, time-intelligence variants, a colour measure for conditional formatting, or set the number format of a measure/column."
+    },
+    {
+      "name": "table",
+      "description": "Create and inspect tables (live): calculated, import (Power Query), date table, columns, calculated columns, hierarchies, calculation groups, profile a table's data."
+    },
+    {
+      "name": "power_query",
+      "description": "Read or change Power Query (M) scripts (live). Run desktop(action='refresh') afterwards."
+    },
+    {
+      "name": "relationship",
+      "description": "Create, change or delete relationships, or get suggestions from the data (live)."
+    },
+    {
+      "name": "role",
+      "description": "Row-level security: create a role, or test a query as that role (live)."
+    },
+    {
+      "name": "model",
+      "description": "Other model changes (live): set any property, delete an object, run TMSL, list model snapshots (saved before every model edit), write model documentation."
+    },
+    {
+      "name": "page",
+      "description": "Report pages (edits the .pbip files; the report must be closed, or use edit_report): list, add, update, delete, duplicate, reorder, background, auto layout, mobile layout."
+    },
+    {
+      "name": "visual",
+      "description": "Report visuals (edits the .pbip files; the report must be closed, or use edit_report): list, visual types, read/write raw JSON, add, add text box, set or remove fields, change type, move/resize, delete."
+    },
+    {
+      "name": "format_visual",
+      "description": "Format a visual (title, colours, labels, legend), colour it by a measure, or style a slicer."
+    },
+    {
+      "name": "filter",
+      "description": "Report, page and visual filters, and the slicer/filter state saved in the files (a common cause of 'wrong numbers')."
+    },
+    {
+      "name": "theme",
+      "description": "Apply a report theme (preset or JSON), or build one from an image."
+    },
+    {
+      "name": "backup",
+      "description": "Undo: 'timeline' lists undo points for report AND model edits together, 'undo' brings both back to one point in one step. Also report-only backups (list, rollback, diff) and git commit."
+    },
+    {
+      "name": "custom_visual",
+      "description": "Custom visuals (.pbiviz): list, install, build, build+install+screenshot loop, new project."
+    },
+    {
+      "name": "check_report",
+      "description": "Check the report: full review (default: layout, design, data issues), 'data' (does every visual show the right numbers: errors, empty visuals and why, values on screen vs the model), layout only, file/schema validation, image measures."
+    }
+  ],
+  "keywords": [
+    "power bi",
+    "dax",
+    "powerbi",
+    "semantic model",
+    "reports"
+  ],
+  "license": "MIT",
+  "compatibility": {
+    "platforms": [
+      "win32"
+    ]
+  }
+}

@@ -1,0 +1,37 @@
+table Sales
+	lineageTag: 72a7fd37-965a-5d88-a06d-b0add5c6d1d6
+
+	measure 'Total Sales' = SUM(Sales[Amount])
+		formatString: #,0
+		lineageTag: 8a1018f4-8239-5d52-b8cb-2183d7517eeb
+
+	measure 'Average Sale' = AVERAGE(Sales[Amount])
+		formatString: #,0.0
+		lineageTag: 2b953937-761a-5214-8acf-6d01c6012c20
+
+	column Region
+		dataType: string
+		lineageTag: 74b158f0-258f-5bf2-ab62-251b35b881b2
+		summarizeBy: none
+		isNameInferred
+		sourceColumn: [Region]
+
+	column Product
+		dataType: string
+		lineageTag: d93d1c79-c41f-53d7-897a-ab7fc23a6c98
+		summarizeBy: none
+		isNameInferred
+		sourceColumn: [Product]
+
+	column Amount
+		dataType: int64
+		lineageTag: 0208dce6-2659-59d0-a998-c3440e3f5199
+		formatString: 0
+		summarizeBy: sum
+		isNameInferred
+		sourceColumn: [Amount]
+
+	partition Sales = calculated
+		mode: import
+		source = DATATABLE("Region", STRING, "Product", STRING, "Amount", INTEGER, {{"North", "Apples", 120}, {"North", "Pears", 80}, {"North", "Plums", 45}, {"South", "Apples", 200}, {"South", "Pears", 60}, {"South", "Plums", 95}, {"East", "Apples", 150}, {"East", "Pears", 110}, {"East", "Plums", 30}, {"West", "Apples", 90}, {"West", "Pears", 140}, {"West", "Plums", 75}})
+

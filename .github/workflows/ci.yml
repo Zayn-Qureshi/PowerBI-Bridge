@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt ruff
+
+      - name: Lint (unused names, undefined names)
+        run: ruff check --select F --target-version py312 .
+
+      - name: Get the Analysis Services libraries from NuGet
+        run: python get_libs.py
+
+      - name: Self-test (model engine loads, all tools register)
+        run: python run_server.py --selftest
+
+      - name: Offline tests on the sample project
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python tests/run_tests.py

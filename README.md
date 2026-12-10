@@ -1,0 +1,213 @@
+# PowerBI-Bridge
+
+MCP server that lets Claude control Power BI Desktop: the live model (TOM/ADOMD), the report files (PBIR in a .pbip project) and the Desktop window.
+
+Works with Claude (Desktop and Code), Codex, Antigravity, Cursor, VS Code, Windsurf and Gemini CLI. Windows only.
+
+## Download
+
+Get `PowerBI-Bridge-<version>.mcpb` (Claude Desktop) or `PowerBI-Bridge-<version>-windows.zip` (every other AI app)
+from the [Releases](https://github.com/Zayn-Qureshi/PowerBI-Bridge/releases) page. `SHA256SUMS.txt` lists their
+hashes; check a download with `Get-FileHash <file>` (PowerShell) or `sha256sum -c SHA256SUMS.txt`.
+
+## Build from source
+
+```powershell
+py -3.12 -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+.venv\Scripts\python.exe get_libs.py       # Microsoft's Analysis Services DLLs from nuget.org into lib\
+.venv\Scripts\python.exe tests\run_tests.py          # tests on a temp copy of tests\sample (made-up data)
+.venv\Scripts\python.exe tests\run_tests.py --live   # also opens the copy in Power BI Desktop
+.venv\Scripts\python.exe build.py          # dist\: exe folder, .mcpb, zip, SHA256SUMS.txt (the built exe is smoke-tested)
+```
+
+**CI/CD (GitHub Actions).** `ci.yml` runs on every push and pull request: lint, the self-test (the model engine
+loads and all tools register) and the offline tests on the sample project. `release.yml` runs when a tag like
+`v1.0.1` is pushed: it checks the tag matches `pbi_bridge.__version__`, builds, smoke-tests the exe and publishes the
+packages with `SHA256SUMS.txt` as a GitHub release. Run it by hand to only build and download the packages.
+
+To release: set `__version__` in `pbi_bridge/__init__.py`, commit, then `git tag v<version>` and `git push --tags`.
+
+## Install and upgrade
+
+1. Double-click `PowerBI-Bridge-<version>.mcpb` (or Claude > Settings > Extensions > Install) and confirm.
+2. **Fully quit Claude** from the system tray (right-click the icon > Quit), then start it again. Closing the window is not
+   enough: the old server keeps running until Claude really exits.
+3. Ask Claude to run `doctor`. It checks Power BI Desktop (Store or installer version), .NET, the analysis libraries,
+   the Desktop language, display scaling, the project folder (OneDrive, long paths) and the optional Node / pbiviz / git,
+   and says how to fix anything that is missing.
+
+### Install for a new user (one click)
+
+Unzip `PowerBI-Bridge-<version>-windows.zip` and double-click `PowerBI-Bridge.exe` (or `Install.cmd`), then click
+**Install**. That:
+
+- installs PowerBI-Bridge for this Windows user (no admin rights) in `%LOCALAPPDATA%\PowerBI-Bridge\app`,
+  with Start menu and desktop shortcuts and an entry in Settings > Apps (with Uninstall);
+- adds it to every AI app it finds: **Claude Desktop**, Codex, Antigravity, Cursor, VS Code, Windsurf, Gemini CLI.
+  No extension or config file to set up by hand: just restart those apps.
+
+Claude Desktop gets it through its config file. If PowerBI-Bridge is already installed in Claude as an extension
+(`.mcpb`), that is kept and the config entry is skipped (a duplicate is removed), so the tools never show up twice.
+The stand-alone Claude Code command line is added automatically only on a PC without Claude Desktop (Claude Code in
+the Claude app already gets it); otherwise click **Add** on the AI apps page.
+An AI app installed later: open PowerBI-Bridge > AI apps > **Add**.
+
+### Control panel
+
+Double-click `PowerBI-Bridge.exe` (or the **PowerBI-Bridge** entry in the Start menu, added on first install) to open
+the control panel. It needs no AI app:
+
+- **Overview:** open reports, which AI apps have PowerBI-Bridge, setup status, projects found.
+- **AI apps:** add or remove PowerBI-Bridge per app (Codex, Antigravity, Cursor, VS Code, Windsurf, Gemini CLI, Claude Code).
+- **Setup check:** the same checks as `doctor`, each with a fix.
+- **Reports:** every .pbip project on this PC; open it in Desktop, or save and close it.
+- **Backups:** the report backups of a project; restore one (the current state is backed up first).
+
+AI apps start the same exe with a piped input stream and get the MCP server instead; `--serve` forces the server and
+`--panel [page]` forces the panel.
+
+### Other AI apps (Codex, Antigravity, Cursor, VS Code, Windsurf, Gemini CLI, Claude Code)
+
+PowerBI-Bridge is a standard MCP server, so any app that supports local (stdio) MCP servers can use it.
+Unzip `PowerBI-Bridge-<version>-windows.zip` (or use `dist\PowerBI-Bridge\`), then run:
+
+```powershell
+.\PowerBI-Bridge.exe --install                  # every supported app found on this PC
+.\PowerBI-Bridge.exe --install codex,antigravity # only these
+.\PowerBI-Bridge.exe --uninstall                 # take it out again
+```
+
+`--install` copies the program to `%LOCALAPPDATA%\PowerBI-Bridge\app` and adds it to each app's MCP config, after
+backing the config up (`*.backup-<time>`). Restart the app afterwards.
+
+| App | Config file | Notes |
+|---|---|---|
+| Codex (CLI, app, VS Code extension) | `~\.codex\config.toml` | all tools; tool timeout raised to 600 s (report edits reopen Desktop); passes the Windows variables the server needs |
+| Antigravity | `~\.gemini\antigravity\mcp_config.json` | all tools (26, well under Antigravity's 100-tool limit) |
+| Cursor | `~\.cursor\mcp.json` | all tools |
+| VS Code (Copilot agent mode) | `%APPDATA%\Code\User\mcp.json` | all tools; comments in that file are not kept (a backup is) |
+| Windsurf | `~\.codeium\windsurf\mcp_config.json` | all tools |
+| Gemini CLI | `~\.gemini\settings.json` | all tools |
+| Claude Code (stand-alone CLI) | `claude mcp add --scope user` | only with `--install claude-code`; inside the Claude app it comes from the .mcpb |
+
+**Tools.** 26 tools, most with an `action` (for example `visual(action='add', ...)`), so every app gets everything
+without hitting tool limits, and each chat carries less tool text (about 36,000 characters of tool descriptions).
+
+The report must be saved as a Power BI Project (.pbip) with the PBIR format for the report tools.
+Windows SmartScreen or antivirus may warn about the unsigned exe on first start; allow it once.
+
+`lib\` holds the Analysis Services client DLLs that are bundled into the exe (`get_libs.py` downloads them; they are not in the repository). `manifest.json` is regenerated from the live tool list on every build.
+
+## Files
+
+| File | What it does |
+|---|---|
+| `pbi_bridge/tools.py` | The 26 tools AI apps see: routes each (tool, action) to a function below |
+| `pbi_bridge/server.py` | Core tools: connection, model edits, report edits, Desktop open/save/close/reload, undo timeline |
+| `pbi_bridge/extra.py` | Desktop helpers, custom visuals, saved state, screenshots and interaction, formatting, model helpers, review |
+| `pbi_bridge/datacheck.py` | `check_report(action='data')`: every visual's numbers vs the model and the screen |
+| `pbi_bridge/register.py`, `panel.py`, `panel_ui.py` | Adding it to AI apps, install/uninstall, the control panel |
+| `pbi_bridge/perf.py` | `performance_audit`, animation measuring and the animation lint |
+| `pbi_bridge/design.py` | Design checks for `review_report`, `auto_layout` templates, `edit_report` |
+| `pbi_bridge/templates.py` | Starter code for custom visuals (follows the smooth-animation rules) |
+| `pbi_bridge/doctor.py` | Setup checks |
+| `pbi_bridge/errors.py` | Turns errors into `[CODE] message` + next step |
+| `pbi_bridge/tom.py` | Live model: connection, model edits, TMSL (`"database": "current"` allowed), refresh, cache clearing |
+| `pbi_bridge/report.py` | PBIR report files: pages, visuals, filters, backups, validation |
+| `pbi_bridge/desktop.py` | Desktop window: find/open/save/close, popups, canvas location, window capture (PrintWindow), clicks |
+
+## What's in 1.0.0
+
+**26 tools; related functions are combined behind an `action`:**
+
+  | Tool | Actions |
+  |---|---|
+  | `status`, `connect`, `doctor`, `describe_model`, `run_dax_query`, `edit_report`, `performance_audit` | (unchanged) |
+  | `project` | find, set |
+  | `desktop` | open, close, save, reload, refresh, go_to_page, click_button, dismiss_popups, cleanup, publish |
+  | `screenshot` | page (default), visual, window, gif |
+  | `interact` | click_slicer, hover, click |
+  | `dax` | validate, test, profile, dependencies, profile_measures |
+  | `measure` | create, time_intelligence, color, number_format |
+  | `table` | calculated, import, date, add_column, calculated_column, hierarchy, calculation_group, profile |
+  | `power_query` | get, set, set_shared |
+  | `relationship` | create, update, suggest |
+  | `role` | create, test |
+  | `model` | set_property, delete, tmsl, snapshots, document |
+  | `page` | list, add, update, delete, duplicate, reorder, background, auto_layout, mobile_layout |
+  | `visual` | list, types, get_json, set_json, add, add_textbox, set_fields, remove_field, change_type, move, delete |
+  | `format_visual` | format (default), color_by_measure, style_slicer |
+  | `filter` | add, list, remove, saved_state, reset_state |
+  | `theme` | apply, from_image |
+  | `backup` | timeline, undo, list, rollback, diff, git_commit |
+  | `custom_visual` | list, install, build, dev_loop, scaffold |
+  | `check_report` | review (default), data, layout, validate, image_measures |
+
+
+A wrong or missing argument returns `[BAD_ARGUMENTS]` with what that action takes. The combining layer is
+`pbi_bridge/tools.py`.
+
+**Live editing without reopening**
+- Model edits (measures, tables, relationships, roles, Power Query, TMSL) go live into the open report.
+- Report edits (pages, visuals, filters, themes) are written to the .pbip files and reloaded into the open Desktop in
+  seconds through Power BI Desktop's built-in Desktop Bridge. Desktop's own unsaved work is saved first, and every save
+  is confirmed on disk. Desktop is only reopened when model objects were added or removed since it loaded the files.
+- `edit_report(steps=[...])` applies many edits in one round, validates them and can screenshot the page.
+- Power BI stays behind your windows while the bridge works; only `interact` (clicks, hovers) brings it forward.
+
+**Never lose work**
+- Closing without saving is refused when Desktop has unsaved changes (`force` to override).
+- One undo for model and report: `backup(action='timeline')` lists undo points, `backup(action='undo')` brings both
+  back in one step (tables and columns it brings back are refreshed). The undo itself can be undone.
+- A lock file stops two AI apps from editing the same project at once (`PROJECT_LOCKED`).
+
+**Checking the result**
+- `check_report(action='data')`: runs every visual's query with its filters and saved slicer selections; explains empty
+  visuals (no rows in the model, filters remove everything and which, blank measure); with the report open, compares
+  what Desktop shows (errors, (Blank) cards, table/matrix/card values and totals) with the model.
+- Screenshots render the Power BI window itself (other apps never appear) and wait for each visual to settle; a visual
+  that never stops moving is named. Also GIF recording, hover, click and slicer clicks.
+- `check_report` review: layout, text contrast (WCAG AA), font and colour consistency, grid alignment, saved slicer
+  selections. `auto_layout` templates on an 8 px grid; mobile layout.
+
+**Speed and animations**
+- `performance_audit`: every visual's query time (cold and warm), model weight (biggest and highest-cardinality
+  columns, unused columns, auto date tables, two-way filters) and page weight.
+- Animation check (`animation_visuals=[...]`): loading vs animation, length, smoothness, freezes, animations that play
+  twice, flickers, whether it ends the same each time, idle CPU, and a slicer test (animates to the new data; the
+  slicer is restored afterwards).
+- Custom visuals: scaffold (basic, d3, three), build, install, dev loop. Templates follow smooth-animation rules, and
+  the build lints the source for endless loops and layout animations.
+
+**Setup and troubleshooting**
+- Control panel (Start menu): connection status per AI app, Add/Update/Remove, "Copy MCP JSON" for any other app,
+  reports, backups, doctor. Installs like an app (shortcuts, Settings > Apps uninstall).
+- `doctor` / `--doctor`: Power BI Desktop (Store or MSI) and whether it can reload without reopening, .NET, libraries,
+  language, display scaling, project folder, AI apps. Errors start with a code and say the next step.
+- `.pbix` reports get a two-step guide to save them as `.pbip`.
+- Dialog and ribbon buttons are also matched in German, French, Spanish, Italian, Portuguese and Dutch.
+- Exe: `--version`, `--help`, Windows file properties; the build smoke-tests the exe and writes `SHA256SUMS.txt`.
+
+## Known risks
+
+| Risk | How it is handled |
+|---|---|
+| A monthly Desktop update renames UI parts (`visualContainerHost`, `reportView.html`) or ribbon labels | `doctor` reports it and says model, DAX and .pbip tools still work; the selectors live in `desktop.py` |
+| PBIR schema version change | `validate_report(check_schemas=True)`; schema versions are read from the project |
+| Desktop in another language | Translated labels and AutomationId matching; refresh falls back to the engine |
+| OneDrive or antivirus locks a file during a write | Retries with backoff, then `FILE_LOCKED` |
+| Very long or non-English folder names | Long-path prefix on file reads and writes |
+| Two AI apps (or windows) edit the same project | Lock file for report and model edits, `PROJECT_LOCKED` |
+| Credentials, privacy-level or gateway prompts during refresh | `refresh_data` lists waiting dialogs; `doctor(windows=True)` |
+| Unsigned exe flagged by SmartScreen | Folder build; allow once (code signing would remove the warning) |
+| A git repository above the project folder | `git_commit_project` only commits where the repository root is the project folder |
+| Large models: slow queries, memory | Row caps and query timeouts in the live-model tools |
+| Desktop Bridge turned off by policy, or an older Desktop | Report edits fall back to close, edit, reopen; `doctor` says so |
+
+## License
+
+MIT, see [LICENSE](LICENSE). The packages also contain Microsoft's Analysis Services client libraries
+(Microsoft.AnalysisServices, Microsoft.AnalysisServices.AdomdClient, Microsoft.Identity.Client), which are under
+Microsoft's own license terms published with those packages on nuget.org. Power BI is a trademark of Microsoft; this
+project is not made or endorsed by Microsoft.

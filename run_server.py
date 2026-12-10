@@ -1,0 +1,102 @@
+"""Entry point: `python run_server.py` or the packaged PowerBI-Bridge.exe.
+
+Flags:
+  --selftest   load the Analysis Services libraries and list open Power BI reports, then exit
+  --register   add this program to Claude Desktop's MCP config, then exit
+  --doctor     check this PC (Power BI Desktop, .NET, libraries, language, display, tools) and print fixes
+  --install [apps]    add PowerBI-Bridge to other AI apps (codex, antigravity, cursor, vscode, windsurf, gemini,
+                      claude-code, claude-desktop); without a list: every app found on this PC
+  --uninstall [apps]  remove it again
+  --uninstall-app     remove PowerBI-Bridge from this PC (what Settings > Apps > Uninstall runs)
+  --panel      open the control panel window (also what a double-click does)
+  --serve      run the MCP server even when started from a terminal
+  --version    print the version and exit
+  --help       print this help and exit
+
+Started by an AI app (stdin is a pipe) it runs the MCP server; double-clicked (stdin is a console) it opens the panel.
+"""
+import json
+import sys
+from pathlib import Path
+
+if not getattr(sys, "frozen", False):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+
+def selftest() -> int:
+    ok = True
+    try:
+        from pbi_bridge import tom
+        tom.load_clr()
+        print("Live model engine (TOM/ADOMD.NET): OK")
+    except Exception as e:
+        ok = False
+        print(f"Live model engine: FAILED - {e}")
+    try:
+        from pbi_bridge import desktop
+        print("Open Power BI reports:", json.dumps([(i["report"], i["port"]) for i in desktop.list_instances()]))
+    except Exception as e:
+        print(f"Desktop detection: FAILED - {e}")
+        ok = False
+    try:
+        import pbi_bridge.server as s
+        print(f"MCP server: OK ({len(s.mcp._tool_manager.list_tools())} tools)")
+    except Exception as e:
+        ok = False
+        print(f"MCP server: FAILED - {e}")
+    return 0 if ok else 1
+
+
+def doctor() -> int:
+    from pbi_bridge import doctor as d
+    rep = d.run()
+    print(d.format_text(rep))
+    return 1 if rep["overall"] == d.FAIL else 0
+
+
+def register() -> int:
+    from pbi_bridge.register import register as reg
+    return reg(Path(sys.executable) if getattr(sys, "frozen", False) else None)
+
+
+def _apps_after(flag: str):
+    i = sys.argv.index(flag)
+    nxt = sys.argv[i + 1] if len(sys.argv) > i + 1 and not sys.argv[i + 1].startswith("-") else ""
+    return [a.strip().lower() for a in nxt.split(",") if a.strip()] or None
+
+
+if __name__ == "__main__":
+    # never keep the program folder as working folder: programs started from here (Power BI Desktop) inherit it
+    # and the folder could then not be updated
+    import os
+    try:
+        os.chdir(Path.home())
+    except OSError:
+        pass
+    if "--version" in sys.argv or "-V" in sys.argv:
+        from pbi_bridge import __version__
+        print(f"PowerBI-Bridge {__version__}")
+        sys.exit(0)
+    if "--help" in sys.argv or "-h" in sys.argv or "/?" in sys.argv:
+        print(__doc__.strip())
+        sys.exit(0)
+    if "--install" in sys.argv:
+        from pbi_bridge.register import install
+        sys.exit(install(_apps_after("--install")))
+    if "--uninstall-app" in sys.argv:
+        from pbi_bridge.register import uninstall_app
+        sys.exit(uninstall_app(quiet="--quiet" in sys.argv))
+    if "--uninstall" in sys.argv:
+        from pbi_bridge.register import uninstall
+        sys.exit(uninstall(_apps_after("--uninstall")))
+    if "--selftest" in sys.argv:
+        sys.exit(selftest())
+    if "--doctor" in sys.argv:
+        sys.exit(doctor())
+    if "--register" in sys.argv:
+        sys.exit(register())
+    if "--panel" in sys.argv or ("--serve" not in sys.argv and sys.stdin is not None and sys.stdin.isatty()):
+        from pbi_bridge.panel import main as panel
+        sys.exit(panel(_apps_after("--panel")[0] if "--panel" in sys.argv and _apps_after("--panel") else "overview"))
+    from pbi_bridge.server import main
+    main()
