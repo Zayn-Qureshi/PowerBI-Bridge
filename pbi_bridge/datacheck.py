@@ -169,6 +169,28 @@ def _blank_result(r: dict, n_groups: int) -> bool:
 
 # ================================================================ query layer
 
+def _error_cause(c: tom.Connection, fields: list[dict], flist: list[tuple[str, str]]) -> dict:
+    """Which part makes a visual's query fail: one of its filters (report, page, slicer or visual level) or its own
+    fields. Tried by leaving each filter out in turn."""
+    def runs(filters: list[str]) -> bool:
+        try:
+            c.query(visual_query(fields, filters), max_rows=1)
+            return True
+        except Exception:
+            return False
+
+    bad = [w for i, (w, _x) in enumerate(flist) if runs([x for j, (_w, x) in enumerate(flist) if j != i])]
+    if bad:
+        return {"cause": f"filter: {bad}",
+                "fix": f"The {bad[0]} filter fails (its field was renamed or deleted, or its value has the wrong "
+                       "type). List filters with filter(action='list') and remove or recreate it."}
+    if flist and runs([]):
+        return {"cause": "filters together",
+                "fix": "The visual works without its filters: check them with filter(action='list')."}
+    return {"cause": "fields",
+            "fix": "A field or measure of the visual is missing or its DAX fails: check the names with "
+                   "describe_model, or dax(action='validate') on the measure."}
+
 def _query_check(p: rpt.ReportProject, pid: str, c: tom.Connection) -> list[dict]:
     report_f, skipped_r = [], []
     _filters_of(read_json(p.definition / "report.json"), "report", report_f, skipped_r)
@@ -216,9 +238,7 @@ def _query_check(p: rpt.ReportProject, pid: str, c: tom.Connection) -> list[dict
             r = c.query(dax, max_rows=500)
         except Exception as e:
             msg = str(e).split("\n")[0][:300]
-            item.update({"status": "error", "detail": msg,
-                         "fix": "A field or measure is missing or its DAX fails: check the names with describe_model, "
-                                "or dax(action='validate') on the measure."})
+            item.update({"status": "error", "detail": msg, **_error_cause(c, fields, flist)})
             out.append(item)
             continue
         ng = len(list(dict.fromkeys(f["dax"] for f in fields if f["kind"] == "group")))

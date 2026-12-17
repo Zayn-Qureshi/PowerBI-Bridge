@@ -150,6 +150,32 @@ def design_findings(p: rpt.ReportProject, pid: str) -> list[dict]:
                             add("warn", f"text {c} has contrast {r:.1f}:1 on its background", "Use darker/lighter text.", title)
                     if st.get("fontFamily"):
                         fonts.add(st["fontFamily"].split(",")[0].strip("' "))
+            pos0 = d.get("position", {})
+            fit = rpt.ReportProject.textbox_fit_warning(_first_props(obj, "general").get("paragraphs") or [],
+                                                        float(pos0.get("width", 0) or 0), float(pos0.get("height", 0) or 0))
+            if fit:
+                add("warn", "text box text is cut off", fit, title)
+        own_bg = bg if bg_show != "false" else page_bg
+        # the big number of cards and KPIs (the theme's 'callout' text colour unless the visual sets its own)
+        if _kind(d) == "card" and vt in rpt.BUILTIN_TYPES:
+            val = (_lit_color(_first_props(obj, "labels").get("color"))
+                   or _lit_color(_first_props(obj, "value").get("fontColor"))
+                   or theme.get("textClasses", {}).get("callout", {}).get("color")
+                   or theme.get("foreground") or "#252423")
+            if HEX.match(str(val)):
+                r = contrast(val, own_bg)
+                if r < 3.0:
+                    add("warn", f"the value {val} on {own_bg} has contrast {r:.1f}:1 (needs 3:1)",
+                        "Set the value colour (format_visual font_color, or the theme's callout/foreground colour).", title)
+        if vt and vt not in rpt.BUILTIN_TYPES and vt != "group" and _lum(own_bg) < 0.18:
+            add("info", f"custom visual on a dark background ({own_bg})",
+                "Custom visuals often draw dark text of their own: check it is readable in a screenshot, and set its "
+                "colours in its own format pane if not.", title)
+        if vt in ("tableEx", "pivotTable"):
+            h = float(d.get("position", {}).get("height", 0) or 0)
+            if 0 < h < 200:
+                add("info", f"the table is {int(h)} px high: it shows about {max(1, int((h - 40) / 24))} rows",
+                    "Make it taller (240 px or more shows about 8 rows) or give it its own page.", title)
         # colours used for data
         for key in ("dataPoint", "labels", "items", "values"):
             for e in obj.get(key, []):
@@ -193,9 +219,39 @@ def _kind(d: dict) -> str:
     return "chart"
 
 
-def layout_page(p: rpt.ReportProject, page: str, template: str, margin: int = 16, gap: int = 16) -> list[dict]:
-    """template: 'dashboard' (heading + slicers on one bar, KPI row, charts in a 2-column grid, tables at the bottom)
-    or 'focus' (KPIs and slicers in a left column, one large main chart, the rest beside it)."""
+def _slicer_mode(d: dict) -> Optional[str]:
+    for e in d.get("visual", {}).get("objects", {}).get("data", []):
+        m = _lit(e.get("properties", {}).get("mode"))
+        if m:
+            return str(m).strip("'")
+    return None
+
+
+def _tall_cards(cards: list) -> tuple[float, list]:
+    """(typical card height, cards much taller than that): those hold a chart (a donut, a sparkline) and are laid
+    out like charts rather than squeezed into a row of plain number cards."""
+    heights = sorted(_height_of(it[1]) for it in cards if _height_of(it[1]) > 0)
+    typical = heights[len(heights) // 2] if heights else 120.0
+    return typical, [it for it in cards if _height_of(it[1]) > 1.6 * max(typical, 104.0)]
+
+
+def _horizontal(d: dict) -> bool:
+    """A slicer whose items are laid out in a row (buttons): it fits the top bar."""
+    for e in d.get("visual", {}).get("objects", {}).get("general", []):
+        o = _lit(e.get("properties", {}).get("orientation"))
+        if o is not None and str(o).rstrip("D").strip("'") in ("1", "1.0", "Horizontal"):
+            return True
+    return False
+
+
+def _height_of(d: dict) -> float:
+    return float(d.get("position", {}).get("height", 0) or 0)
+
+
+def layout_page(p: rpt.ReportProject, page: str, template: str, margin: int = 16, gap: int = 16) -> dict:
+    """template: 'dashboard' (heading + dropdown slicers on one bar, KPI row, charts in a 2-column grid, tables at
+    the bottom) or 'focus' (KPIs and slicers in a left column, one large main chart, the rest beside it).
+    Returns {'placed': [...], 'warnings': [...]}: warnings say when something had to be made too small."""
     pid = p.resolve_page(page)
     pw, ph = p._page_size(pid)
     items = []
@@ -210,6 +266,10 @@ def layout_page(p: rpt.ReportProject, page: str, template: str, margin: int = 16
         return round(v / 8) * 8
 
     placed = []
+    warnings: list[str] = []
+
+    def name_of(it):
+        return rpt._visual_title(it[1]) or it[1].get("visual", {}).get("visualType")
 
     def put(it, x, y, w, h):
         pos = it[1].setdefault("position", {})
@@ -217,48 +277,88 @@ def layout_page(p: rpt.ReportProject, page: str, template: str, margin: int = 16
         x0, y0 = snap(x), snap(y)
         pos.update({"x": float(x0), "y": float(y0), "width": float(snap(x + w) - x0), "height": float(snap(y + h) - y0)})
         write_json(it[0], it[1])
-        placed.append({"visual": rpt._visual_title(it[1]) or it[1].get("visual", {}).get("visualType"),
-                       **{k: int(pos[k]) for k in ("x", "y", "width", "height")}})
+        placed.append({"visual": name_of(it), **{k: int(pos[k]) for k in ("x", "y", "width", "height")}})
 
     by = {k: [it for it in items if it[2] == k] for k in ("heading", "slicer", "card", "chart", "table")}
     inner_w = pw - 2 * margin
     y = margin
     if template == "dashboard":
         bar_h = 56
-        heads, slic = by["heading"], by["slicer"]
+        # the top bar fits dropdown and tile slicers, and list slicers laid out horizontally; a vertical list slicer
+        # there would show one item, so it goes to the KPI row instead
+        bar_slicers = [it for it in by["slicer"] if (_slicer_mode(it[1]) or "Basic") in ("Dropdown", "Tile")
+                       or _horizontal(it[1]) or it[1].get("visual", {}).get("visualType") != "slicer"]
+        list_slicers = [it for it in by["slicer"] if it not in bar_slicers]
+        heads, slic = by["heading"], bar_slicers
         if heads or slic:
-            head_w = inner_w * (0.45 if slic else 1.0)
+            # title on the left (a text box, or often part of the page background), slicers on the right
+            title_w = inner_w * 0.42
             for it in heads[:1]:
-                put(it, margin, y, head_w, bar_h)
+                put(it, margin, y, title_w, bar_h)
             if slic:
-                sw = (inner_w - head_w - gap * len(slic)) / len(slic) if heads else (inner_w - gap * (len(slic) - 1)) / len(slic)
-                x0 = margin + (head_w + gap if heads else 0)
-                for i, it in enumerate(slic):
-                    put(it, x0 + i * (sw + gap), y, sw, bar_h)
+                weight = [2.0 if _horizontal(it[1]) else 1.0 for it in slic]
+                room = inner_w - title_w - gap
+                unit = min(240.0, (room - gap * (len(slic) - 1)) / sum(weight))
+                x0 = margin + inner_w - (unit * sum(weight) + gap * (len(slic) - 1))
+                for it, wt in zip(slic, weight):
+                    put(it, x0, y, unit * wt, bar_h)
+                    x0 += unit * wt + gap
             y += bar_h + gap
             for it in heads[1:]:
                 put(it, margin, y, inner_w, 40)
                 y += 40 + gap
+        # the KPI row is as tall as a typical card; a card much taller than the others (a donut or a card with a
+        # chart inside) is laid out with the charts instead of stretching the whole row
         cards = by["card"]
-        if cards:
-            cw = (inner_w - gap * (len(cards) - 1)) / len(cards)
-            for i, it in enumerate(cards):
-                put(it, margin + i * (cw + gap), y, cw, 104)
-            y += 104 + gap
-        charts, tables = by["chart"], by["table"]
-        rows = [charts[i:i + 2] for i in range(0, len(charts), 2)]
-        n_rows = len(rows) + (1 if tables else 0)
-        if n_rows:
-            row_h = max(160, (ph - margin - y - gap * (n_rows - 1)) / n_rows)
+        typical, tall = _tall_cards(cards)
+        row_items = [it for it in cards if it not in tall] + list_slicers
+        if row_items:
+            card_h = max(104.0, min(160.0, typical))
+            if list_slicers:
+                card_h = max(card_h, 160.0)
+            cw = (inner_w - gap * (len(row_items) - 1)) / len(row_items)
+            for i, it in enumerate(row_items):
+                put(it, margin + i * (cw + gap), y, cw, card_h)
+            y += card_h + gap
+        # charts (in reading order) then tables, in a grid with as few columns as fit the page
+        cells = sorted(tall + by["chart"], key=lambda it: (it[1].get("position", {}).get("y", 0),
+                                                          it[1].get("position", {}).get("x", 0))) + by["table"]
+        avail = ph - margin - y
+        if cells:
+            def need(row):   # a row with a table needs room for a few rows of it
+                return 200.0 if any(it[2] == "table" for it in row) else 160.0
+            best = None
+            for cols in (1, 2, 3, 4):
+                rows = [cells[i:i + cols] for i in range(0, len(cells), cols)]
+                row_h = (avail - gap * (len(rows) - 1)) / len(rows)
+                if cols == 1 and len(cells) > 1 and not by["table"]:
+                    continue   # one chart per row only when that is all there is
+                if all(row_h >= need(r) for r in rows):
+                    best = (rows, row_h)
+                    break
+            if best is None:
+                cols = 4 if len(cells) > 6 else 3
+                rows = [cells[i:i + cols] for i in range(0, len(cells), cols)]
+                best = (rows, (avail - gap * (len(rows) - 1)) / len(rows))
+                warnings.append(f"{len(cells)} charts and tables don't fit one page at a readable size: they were "
+                                f"made {int(best[1])} px tall to stay on the page. Move some to another page or "
+                                "use template='focus'.")
+            rows, row_h = best
             for row in rows:
-                w = (inner_w - gap * (len(row) - 1)) / len(row)
-                for i, it in enumerate(row):
-                    put(it, margin + i * (w + gap), y, w, row_h)
+                weight = [2.0 if it[2] == "table" and len(row) > 1 else 1.0 for it in row]
+                unit = (inner_w - gap * (len(row) - 1)) / sum(weight)
+                x0 = margin
+                for it, wt in zip(row, weight):
+                    put(it, x0, y, unit * wt, row_h)
+                    x0 += unit * wt + gap
                 y += row_h + gap
-            if tables:
-                w = (inner_w - gap * (len(tables) - 1)) / len(tables)
-                for i, it in enumerate(tables):
-                    put(it, margin + i * (w + gap), y, w, row_h)
+            small = [name_of(it) for r in rows for it in r if it[2] == "table" and row_h < 200]
+            if small:
+                warnings.append(f"The table(s) {small} got only {int(row_h)} px (about "
+                                f"{max(1, int((row_h - 40) / 24))} rows).")
+        if list_slicers:
+            warnings.append(f"List slicers {[name_of(t) for t in list_slicers]} were put in the KPI row (the top bar "
+                            "only fits dropdown, tile or horizontal slicers). Make them dropdowns to put them in the bar.")
     elif template == "focus":
         side_w = snap(inner_w * 0.24)
         main_x = margin + side_w + gap
@@ -268,24 +368,45 @@ def layout_page(p: rpt.ReportProject, page: str, template: str, margin: int = 16
             put(it, margin, sy, inner_w, 48)
             sy += 48 + gap
         top = sy
-        left = by["slicer"] + by["card"]
+        _typ, tall = _tall_cards(by["card"])
+        left = by["slicer"] + [it for it in by["card"] if it not in tall]
         if left:
-            h = (ph - margin - top - gap * (len(left) - 1)) / len(left)
-            for i, it in enumerate(left):
-                put(it, margin, top + i * (h + gap), side_w, min(h, 140 if it[2] == "card" else 64))
-        rest = by["chart"] + by["table"]
+            # stacked top to bottom: a dropdown needs 64 px, a card up to 140, a list slicer up to 220; when they
+            # don't all fit, everything but the dropdowns shrinks by the same factor
+            room = ph - margin - top - gap * (len(left) - 1)
+            want = [64.0 if it[2] == "slicer" and _slicer_mode(it[1]) == "Dropdown" else
+                    140.0 if it[2] == "card" else 220.0 for it in left]
+            fixed = sum(w for w, it in zip(want, left) if w == 64.0 and it[2] == "slicer")
+            flex = sum(want) - fixed
+            k = min(1.0, max(0.0, room - fixed) / flex) if flex else 1.0
+            if k < 1.0:
+                want = [w if (w == 64.0 and it[2] == "slicer") else w * k for w, it in zip(want, left)]
+            if k < 0.6:
+                warnings.append(f"{len(left)} cards and slicers don't fit the side column at a readable size. "
+                                "Use template='dashboard' or fewer of them.")
+            sy2 = top
+            for it, h in zip(left, want):
+                put(it, margin, sy2, side_w, h)
+                sy2 += h + gap
+        rest = by["chart"] + tall + by["table"]   # a tall card (donut, chart inside) needs a chart-sized cell
         if rest:
             main, others = rest[0], rest[1:]
             main_h = (ph - margin - top) * (0.62 if others else 1.0) - (gap if others else 0)
             put(main, main_x, top, main_w, main_h)
             if others:
                 oy = top + main_h + gap
-                w = (main_w - gap * (len(others) - 1)) / len(others)
-                for i, it in enumerate(others):
-                    put(it, main_x + i * (w + gap), oy, w, ph - margin - oy)
+                weight = [2.0 if it[2] == "table" else 1.0 for it in others]
+                unit = (main_w - gap * (len(others) - 1)) / sum(weight)
+                ox = main_x
+                for it, wt in zip(others, weight):
+                    put(it, ox, oy, unit * wt, ph - margin - oy)
+                    ox += unit * wt + gap
     else:
-        raise ValueError("template: dashboard | focus")
-    return placed
+        raise ValueError("INVALID_ARGUMENT: template: dashboard | focus")
+    off = [x["visual"] for x in placed if x["y"] + x["height"] > ph + 1]
+    if off and not any("below the page" in w for w in warnings):
+        warnings.append(f"{off} reach below the page: use fewer visuals per page or another template.")
+    return {"placed": placed, "warnings": warnings}
 
 
 # ================================================================ batch editing
@@ -301,15 +422,17 @@ REPORT_EDIT_TOOLS = {
 
 @mcp.tool()
 def edit_report(steps: list[dict], reopen: bool = True, screenshot_page: Optional[str] = None,
-                stop_on_error: bool = True):
+                stop_on_error: bool = True, all_or_nothing: bool = False):
     """Make several report edits in one round, then validate and (optionally) screenshot a page.
     If the report is open in Desktop, it stays open: Desktop's unsaved work is saved, the edits are written and
-    Desktop reloads the files once (about a second; unsaved model changes are kept), then saves. Desktops that
+    Desktop reloads the files once (a few seconds; unsaved model changes are kept), then saves. Desktops that
     cannot reload (older version, bridge turned off) are closed, edited and reopened instead.
     steps: [{'tool': 'visual', 'action': 'add', 'args': {'page': ..., 'visual_type': ..., 'fields': [...]}},
             {'tool': 'format_visual', 'args': {...}}, {'tool': 'page', 'action': 'auto_layout', 'args': {...}}, ...]
     Allowed: the report-editing actions of page, visual, format_visual, filter (add, remove, reset_state), theme,
-    custom_visual (install) and backup (rollback)."""
+    custom_visual (install) and backup (rollback).
+    A step that fails changes nothing; with stop_on_error the steps after it are skipped and the ones before it
+    stay. all_or_nothing=True undoes every step if any fails."""
     from . import tools
     from .errors import explain
     from .server import _live_finish, _live_prepare, _open_instance, _take_lock, open_report
@@ -334,23 +457,56 @@ def edit_report(steps: list[dict], reopen: bool = True, screenshot_page: Optiona
     _take_lock(p)
     inst = _open_instance(p)
     live = _live_prepare(p, inst) if inst else None
-    first_backup = p.backup("edit-report")
+    first_backup = None
     results = []
-    S.batch = True
+    had = set(p.list_backups())
     try:
-        for i, (name, fn, args) in enumerate(plan, 1):
-            try:
-                r = fn(**args)
-                results.append({"step": i, "tool": name, "ok": True,
-                                "result": r if isinstance(r, (dict, list, str, int, float, bool, type(None))) else str(r)})
-            except Exception as e:
-                results.append({"step": i, "tool": name, "ok": False, "error": explain(e)})
-                if stop_on_error:
-                    break
-    finally:
+        first_backup = p.backup("edit-report")
+        S.batch = True
+        try:
+            for i, (name, fn, args) in enumerate(plan, 1):
+                before = p.last_backup
+                try:
+                    r = fn(**args)
+                    results.append({"step": i, "tool": name, "ok": True,
+                                    "result": r if isinstance(r, (dict, list, str, int, float, bool, type(None))) else str(r)})
+                except Exception as e:
+                    # a step that fails half-way is undone on its own: the steps before it stay
+                    step_backup = p.last_backup if p.last_backup != before else None
+                    if step_backup:
+                        p.restore_report_definition(step_backup)
+                        p.drop_backup(step_backup)
+                    results.append({"step": i, "tool": name, "ok": False, "error": explain(e),
+                                    "note": "this step changed nothing"})
+                    if stop_on_error or all_or_nothing:
+                        break
+        finally:
+            S.batch = False
+        failed = not all(r["ok"] for r in results)
+        if all_or_nothing and failed:
+            p.restore_report_definition(first_backup)
+            for bid in set(p.list_backups()) - had:   # the batch's own undo points: nothing of it remains
+                p.drop_backup(bid)
+            out = {"steps": results, "ok": False, "undone": True,
+                   "note": "A step failed, so every step was undone (all_or_nothing): the report is as it was."}
+            if live and live["mode"] == "reopen":
+                out.update(_live_finish(p, live, True, reopen=reopen))
+            return out   # reload mode: Desktop still shows exactly these files
+    except Exception:
+        # something outside the steps failed: put the files back and bring Desktop back if it was closed for this
         S.batch = False
+        if first_backup:
+            p.restore_report_definition(first_backup)
+            for bid in set(p.list_backups()) - had:
+                p.drop_backup(bid)
+        if live and live["mode"] == "reopen":
+            _live_finish(p, live, True, reopen=reopen)
+        raise
     check = p.validate(fetch_schemas=False)
     out = {"steps": results, "ok": all(r["ok"] for r in results) and check["ok"], "undo": f"backup(action='rollback', backup_id='{first_backup}')"}
+    if failed:
+        out["note"] = ("Steps before the failed one were applied (the failed step changed nothing). To make the "
+                       "whole batch all-or-nothing, pass all_or_nothing=True.")
     if not check["ok"]:
         out["problems"] = check["problems"]
     if live:

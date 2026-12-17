@@ -384,14 +384,19 @@ def field_resolver(conn: Connection):
     def build():
         with conn.model() as (_db, model):
             d = {}
+            names = {}
             for t in model.Tables:
                 tl = str(t.Name)
                 entries = {}
                 for c in t.Columns:
+                    if str(c.Type) == "RowNumber":   # the hidden internal row-number column
+                        continue
                     entries[str(c.Name).lower()] = {"kind": "column", "dataType": str(c.DataType).lower(), "table": tl, "name": str(c.Name)}
                 for m in t.Measures:
                     entries[str(m.Name).lower()] = {"kind": "measure", "dataType": None, "table": tl, "name": str(m.Name)}
                 d[tl.lower()] = entries
+                names[tl.lower()] = tl
+            cache["names"] = names
             return d
 
     def resolve(table: str, name: str):
@@ -399,6 +404,14 @@ def field_resolver(conn: Connection):
             cache["d"] = build()
         return cache["d"].get(table.lower(), {}).get(name.lower())
 
+    def known() -> dict[str, tuple[str, dict[str, str]]]:
+        """{table lower: (table name, {field lower: field name})}: every table and field of the live model."""
+        if "d" not in cache:
+            cache["d"] = build()
+        return {tl: (cache["names"][tl], {k: e["name"] for k, e in entries.items()})
+                for tl, entries in cache["d"].items()}
+
+    resolve.known = known
     return resolve
 
 
@@ -504,11 +517,16 @@ def upsert_calculated_column(conn: Connection, table: str, name: str, expression
         return action
 
 
+def _first_partition(table):
+    """A table's first partition. Partitions[0] fails under pythonnet: the collection's indexer takes a name."""
+    return next(iter(table.Partitions), None)
+
+
 def create_calculated_table(conn: Connection, name: str, expression: str) -> str:
     with conn.model() as (_db, model):
         existing = model.Tables.Find(name)
         if existing is not None:
-            p = existing.Partitions[0]
+            p = _first_partition(existing)
             if str(p.SourceType) != "Calculated":
                 raise ModelError(f"Table {name!r} exists and is not a calculated table.")
             _set(p.Source, "Expression", expression)
@@ -525,6 +543,21 @@ def create_calculated_table(conn: Connection, name: str, expression: str) -> str
         model.Tables.Add(t)
         conn.save(model)
         return "created"
+
+
+def calculate_table(conn: Connection, name: str) -> Optional[str]:
+    """Recalculate one calculated table so it holds data at once (a new or changed one is empty until then).
+    Returns None when done, else the engine's message (the table itself is kept)."""
+    try:
+        with conn.model() as (_db, model):
+            t = model.Tables.Find(name)
+            if t is None:
+                return f"table {name!r} not found"
+            t.RequestRefresh(T.RefreshType.Calculate)
+            conn.save(model)
+        return None
+    except Exception as e:   # noqa: BLE001
+        return str(e).strip()[:400]
 
 
 def create_import_table(conn: Connection, name: str, m_expression: str, columns: Optional[list[dict]] = None) -> str:
@@ -553,7 +586,9 @@ def create_import_table(conn: Connection, name: str, m_expression: str, columns:
 def set_power_query(conn: Connection, table: str, m_expression: str) -> str:
     with conn.model() as (_db, model):
         t = find_table(model, table)
-        p = t.Partitions[0]
+        p = _first_partition(t)
+        if p is None:
+            raise ModelError(f"{table} has no partition.")
         if str(p.SourceType) != "M":
             raise ModelError(f"{table} partition source is {p.SourceType}, not Power Query (M).")
         old = str(_get(p.Source, "Expression"))
@@ -769,6 +804,26 @@ def set_property(conn: Connection, kind: str, name: str, prop: str, value: Any, 
             raise ModelError(f"{kind} has no property {prop!r}.")
         current = getattr(obj, prop)
         old = _py(current) if not hasattr(current, "Name") else str(current.Name)
+        if prop == "Name" and kind in ("measure", "column", "table"):
+            new_name = str(value).strip()
+            if not new_name:
+                raise ModelError("INVALID_ARGUMENT: the new name must not be empty.")
+            if new_name != old:
+                clash = _name_clash(model, kind, obj, new_name)
+                if clash:
+                    raise ModelError(f"NAME_CONFLICT: {clash} already exists with the name {new_name!r}.")
+            try:
+                obj.RequestRename(new_name)   # renames and rewrites the DAX that refers to it
+            except Exception:
+                obj.Name = new_name
+            conn.save(model)
+            stale = _old_references(model, kind, table_name=str(obj.Table.Name) if kind != "table" else old,
+                                    old=old)
+            out = {"property": prop, "old": old, "new": str(obj.Name),
+                   "table": str(obj.Table.Name) if kind != "table" else str(obj.Name)}
+            if stale:
+                out["stillReferenceOldName"] = stale
+            return out
         if prop == "SortByColumn":
             obj.SortByColumn = _find(obj.Table.Columns, str(value), "Column") if value else None
         elif current is not None and isinstance(current, System.Enum):
@@ -786,6 +841,54 @@ def set_property(conn: Connection, kind: str, name: str, prop: str, value: Any, 
         conn.save(model)
         new = getattr(obj, prop)
         return {"property": prop, "old": old, "new": _py(new) if not hasattr(new, "Name") else str(new.Name)}
+
+
+def _name_clash(model, kind: str, obj, new: str) -> Optional[str]:
+    """What already has this name: measure and column names share one space per table, and measure names are
+    unique across the model."""
+    low = new.lower()
+    if kind == "table":
+        hit = next((t for t in model.Tables if str(t.Name).lower() == low and t != obj), None)
+        return f"table {hit.Name}" if hit is not None else None
+    for t in model.Tables:
+        for m in t.Measures:
+            if str(m.Name).lower() == low and m != obj:
+                return f"measure {t.Name}[{m.Name}]"
+        if t == obj.Table:
+            for c in t.Columns:
+                if str(c.Name).lower() == low and c != obj:
+                    return f"column {t.Name}[{c.Name}]"
+    if kind == "measure":   # a measure may not share a name with any column of the model either
+        for t in model.Tables:
+            for c in t.Columns:
+                if str(c.Name).lower() == low and str(c.Type) != "RowNumber":
+                    return f"column {t.Name}[{c.Name}]"
+    return None
+
+
+def _old_references(model, kind: str, table_name: str, old: str) -> list[str]:
+    """DAX that still names the old name after a rename (the rename's own fix-up should leave none)."""
+    import re as _re
+    qt = _re.escape(table_name)
+    if kind == "table":
+        pat = _re.compile(r"(?<![\w\]])(?:'" + qt + r"'|" + qt + r")\s*\[", _re.I)
+    elif kind == "measure":
+        pat = _re.compile(r"\[" + _re.escape(old) + r"\]", _re.I)
+    else:
+        pat = _re.compile(r"(?:'" + qt + r"'|(?<![\w'])" + qt + r")\s*\[" + _re.escape(old) + r"\]", _re.I)
+    out = []
+    for t in model.Tables:
+        for m in t.Measures:
+            if pat.search(str(m.Expression or "")):
+                out.append(f"measure {t.Name}[{m.Name}]")
+        for c in t.Columns:
+            if str(c.Type) == "Calculated" and pat.search(str(getattr(c, "Expression", "") or "")):
+                out.append(f"column {t.Name}[{c.Name}]")
+        for pt in t.Partitions:
+            src = getattr(pt, "Source", None)
+            if src is not None and "Calculated" in str(pt.SourceType) and pat.search(str(src.Expression or "")):
+                out.append(f"calculated table {t.Name}")
+    return out
 
 
 def _fill_database(node: Any, db_name: str) -> Any:
@@ -879,6 +982,89 @@ def q(name: str) -> str:
 
 def b(name: str) -> str:
     return "[" + name.replace("]", "]]") + "]"
+
+
+_VOLATILE = {"modifiedTime", "structureModifiedTime", "refreshedTime", "lastUpdate", "lastSchemaUpdate",
+             "lastProcessed", "createdTimestamp", "state", "errorMessage", "id"}
+_MEASURE_KEYS = {"name", "expression", "formatString", "displayFolder", "description", "isHidden", "lineageTag",
+                 "annotations", "dataCategory"}
+# set by the engine from the expression (read-only in TOM): ignored when comparing, never written back
+_MEASURE_COMPUTED = {"dataType"} | _VOLATILE
+
+
+def _measure_def(m: dict) -> dict:
+    return {k: _strip_volatile(v) for k, v in m.items() if k not in _MEASURE_COMPUTED}
+
+
+def _strip_volatile(node: Any, drop_measures: bool = False) -> Any:
+    if isinstance(node, dict):
+        return {k: _strip_volatile(v, drop_measures) for k, v in node.items()
+                if k not in _VOLATILE and not (drop_measures and k == "measures")}
+    if isinstance(node, list):
+        return [_strip_volatile(v, drop_measures) for v in node]
+    return node
+
+
+def restore_measures_live(conn: Connection, bim: Path) -> Optional[dict]:
+    """Bring the live model back to a snapshot WITHOUT reopening Desktop, when the snapshot differs from the live
+    model in measures only (the usual undo: a measure added, changed, renamed or deleted). Returns what changed,
+    or None when anything else differs (then the caller restores the files and reopens)."""
+    load_clr()
+    snap = json.loads(Path(bim).read_text(encoding="utf-8"))
+    with conn.server() as srv:
+        live = json.loads(str(T.JsonSerializer.SerializeDatabase(srv.Databases[0])))
+    s_model, l_model = snap.get("model", {}), live.get("model", {})
+    if _strip_volatile(s_model, True) != _strip_volatile(l_model, True):
+        return None
+    want: dict[tuple[str, str], dict] = {}
+    for t in s_model.get("tables", []):
+        for m in t.get("measures", []):
+            if set(m) - _MEASURE_KEYS - _MEASURE_COMPUTED:
+                return None   # KPIs, dynamic format strings, ...: not rebuilt here
+            want[(t["name"], m["name"])] = m
+    have = {(t["name"], m["name"]): m for t in l_model.get("tables", []) for m in t.get("measures", [])}
+    strip = _measure_def
+    if {k: strip(v) for k, v in want.items()} == {k: strip(v) for k, v in have.items()}:
+        return {"changed": [], "added": [], "removed": []}
+
+    def text(v: Any) -> str:
+        return "\n".join(v) if isinstance(v, list) else str(v or "")
+
+    out = {"changed": [], "added": [], "removed": []}
+    with conn.model() as (_db, model):
+        for (tn, mn), m in have.items():
+            if (tn, mn) not in want:
+                t = find_table(model, tn)
+                t.Measures.Remove(next(x for x in t.Measures if str(x.Name) == mn))
+                out["removed"].append(f"{tn}[{mn}]")
+        for (tn, mn), m in want.items():
+            if (tn, mn) in have and strip(have[(tn, mn)]) == strip(m):
+                continue
+            t = find_table(model, tn)
+            obj = next((x for x in t.Measures if str(x.Name) == mn), None)
+            if obj is None:
+                obj = T.Measure()
+                obj.Name = mn
+                if m.get("lineageTag"):
+                    obj.LineageTag = m["lineageTag"]
+                t.Measures.Add(obj)
+                out["added"].append(f"{tn}[{mn}]")
+            else:
+                out["changed"].append(f"{tn}[{mn}]")
+            obj.Expression = text(m.get("expression"))
+            obj.FormatString = m.get("formatString") or ""
+            obj.DisplayFolder = m.get("displayFolder") or ""
+            obj.Description = text(m.get("description"))
+            obj.IsHidden = bool(m.get("isHidden", False))
+            obj.DataCategory = m.get("dataCategory") or ""
+            obj.Annotations.Clear()
+            for a in m.get("annotations", []) or []:
+                ann = T.Annotation()
+                ann.Name = a["name"]
+                ann.Value = text(a.get("value"))
+                obj.Annotations.Add(ann)
+        conn.save(model)
+    return out
 
 
 def bim_to_tmdl(bim: Path, folder: Path) -> frozenset:

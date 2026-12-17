@@ -64,6 +64,16 @@ VISUAL_ROLES: dict[str, list[str]] = {
     "actionButton": [],
 }
 
+# Every built-in visual type Desktop knows (visualType in visual.json). Anything else must be a custom visual
+# installed in the report (resourcePackages) or listed in publicCustomVisuals (AppSource).
+BUILTIN_TYPES = set(VISUAL_ROLES) | {
+    "hundredPercentStackedAreaChart", "lineStackedColumnComboChart", "shapeMap", "image", "basicShape",
+    "advancedSlicerVisual", "listSlicer", "textSlicer", "qnaVisual", "scriptVisual", "pythonVisual", "azureMap",
+    "aiNarratives", "bookmarkNavigator", "pageNavigator", "scorecard", "rdlVisual", "esriVisual",
+    "PowerApps_PowerBI_Visual_Preview",
+}
+
+
 # Roles where a plain numeric column should be aggregated.
 VALUE_ROLES = {"Y", "Y2", "X", "Size", "Indicator", "Goal", "MinValue", "MaxValue", "TargetValue", "Data", "Target"}
 
@@ -104,6 +114,59 @@ def lit(value: Any) -> dict:
 
 def solid(color: str) -> dict:
     return {"solid": {"color": lit(color)}}
+
+
+class _DateLit:
+    """A date filter value (written as datetime'...' in the report files)."""
+    def __init__(self, d):
+        self.d = d
+
+    def __repr__(self):
+        return self.d.strftime("%Y-%m-%d")
+
+
+def _lit_expr(v: Any) -> dict:
+    if isinstance(v, _DateLit):
+        return {"Literal": {"Value": "datetime'" + v.d.strftime("%Y-%m-%dT%H:%M:%S") + "'"}}
+    return lit(v)["expr"]
+
+
+def hex_color(c: Any, what: str = "Colour") -> str:
+    """'#RRGGBB' (also accepts 'RRGGBB' and '#RGB'); anything else is refused before it reaches the files, where
+    Desktop would silently drop the whole property it belongs to."""
+    s = str(c or "").strip()
+    if re.fullmatch(r"#?[0-9A-Fa-f]{3}", s):
+        s = "#" + "".join(ch * 2 for ch in s.lstrip("#"))
+    if not re.fullmatch(r"#?[0-9A-Fa-f]{6}", s):
+        raise ReportError(f"INVALID_ARGUMENT: {what} must be #RRGGBB (e.g. '#1F77B4'), got {c!r}.")
+    return "#" + s.lstrip("#").upper()
+
+
+def text_height(paragraphs: list, width: float, default_pt: float = 10.0) -> float:
+    """Estimated height (px) a text box needs for these paragraphs at this width (Segoe UI, wrapped)."""
+    import math
+    total = 8.0   # the text box's own padding
+    for para in paragraphs or []:
+        runs = para.get("textRuns", []) if isinstance(para, dict) else []
+        text = "".join(str(r.get("value", "")) for r in runs)
+        sizes, bold = [], False
+        for r in runs:
+            st = r.get("textStyle", {}) or {}
+            try:
+                sizes.append(float(str(st.get("fontSize", default_pt)).lower().rstrip("pt").strip() or default_pt))
+            except ValueError:
+                sizes.append(default_pt)
+            bold = bold or str(st.get("fontWeight", "")).lower() == "bold"
+        px = max(sizes or [default_pt]) * 96 / 72
+        per_line = max(1, int((width - 16) / (px * (0.6 if bold else 0.55))))
+        lines = max(1, math.ceil(len(text) / per_line))
+        total += lines * px * 1.25
+    return total
+
+
+# Report folders that hold files the definition points at (images, themes, custom visual packages). Backups keep
+# them too: Desktop deletes a registered file it thinks is unused when it saves, and an undo must bring it back.
+RESOURCE_DIRS = ("StaticResources", "CustomVisuals")
 
 
 def long_path(p: Path) -> Path:
@@ -233,6 +296,7 @@ class ReportProject:
         self.backup_root = self.root / ".bridge_backups"
         self.model_dir = self._find_model_dir()
         self._schemas = None
+        self.last_backup: Optional[str] = None   # the backup taken for the edit in progress
 
     def _find_model_dir(self) -> Optional[Path]:
         pbir = self.report_dir / "definition.pbir"
@@ -369,10 +433,80 @@ class ReportProject:
             raise ReportError(f"Backup not found: {backup_id}")
         shutil.rmtree(self.definition)
         shutil.copytree(src, self.definition)
+        self._restore_resources(self.backup_root / backup_id)
         self._schemas = None
 
+    # Resource files (images, themes, custom visual packages) are kept once each in a shared store, named by their
+    # content hash; every backup lists which file had which content. 40 backups of a report with a 5 MB background
+    # image then cost 5 MB, not 200 MB.
+
+    @property
+    def _blob_dir(self) -> Path:
+        return self.backup_root / "_files"
+
+    def _save_resources(self, dest: Path) -> None:
+        import hashlib
+        manifest: dict[str, str] = {}
+        for top in RESOURCE_DIRS:
+            root = self.report_dir / top
+            if not root.is_dir():
+                continue
+            for f in root.rglob("*"):
+                if not f.is_file():
+                    continue
+                data = f.read_bytes()
+                h = hashlib.sha1(data).hexdigest()
+                blob = self._blob_dir / h
+                if not blob.is_file():
+                    self._blob_dir.mkdir(parents=True, exist_ok=True)
+                    blob.write_bytes(data)
+                manifest[f.relative_to(self.report_dir).as_posix()] = h
+        (dest / "resources.json").write_text(json.dumps(manifest, indent=1), encoding="utf-8")
+
+    def _restore_resources(self, backup_dir: Path) -> list[str]:
+        """Make the resource folders exactly what they were at the backup: files brought back, files added since
+        removed. Backups made before resources were kept (no resources.json) leave the folders as they are."""
+        mf = backup_dir / "resources.json"
+        if not mf.is_file():
+            return []
+        manifest: dict[str, str] = json.loads(mf.read_text(encoding="utf-8"))
+        changed = []
+        for rel, h in manifest.items():
+            target = self.report_dir / rel
+            blob = self._blob_dir / h
+            if not blob.is_file():
+                continue
+            data = blob.read_bytes()
+            if not target.is_file() or target.read_bytes() != data:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                _retry_io(lambda t=target, d=data: t.write_bytes(d), str(target))
+                changed.append(rel)
+        for top in RESOURCE_DIRS:
+            root = self.report_dir / top
+            if not root.is_dir():
+                continue
+            for f in root.rglob("*"):
+                if f.is_file() and f.relative_to(self.report_dir).as_posix() not in manifest:
+                    _retry_io(f.unlink, str(f))
+                    changed.append(f.relative_to(self.report_dir).as_posix())
+        return changed
+
+    def _prune_blobs(self) -> None:
+        if not self._blob_dir.is_dir():
+            return
+        keep: set[str] = set()
+        for mf in self.backup_root.glob("*/resources.json"):
+            try:
+                keep.update(json.loads(mf.read_text(encoding="utf-8")).values())
+            except (OSError, ValueError):
+                return   # never delete a file a backup might still need
+        for blob in self._blob_dir.iterdir():
+            if blob.name not in keep:
+                blob.unlink(missing_ok=True)
+
     def backup(self, label: str, model: bool = False) -> str:
-        """Copy the report definition (and with model=True the model definition too) and add it to the timeline."""
+        """Copy the report definition and its resource files (and with model=True the model definition too) and add
+        it to the timeline."""
         self.backup_root.mkdir(exist_ok=True)
         bid = time.strftime("%Y%m%d-%H%M%S") + "_" + re.sub(r"[^A-Za-z0-9_-]+", "-", label)[:40]
         dest = self.backup_root / bid
@@ -381,14 +515,53 @@ class ReportProject:
             dest = self.backup_root / f"{bid}-{n}"
             n += 1
         shutil.copytree(self.definition, dest / "definition")
+        self._save_resources(dest)
         both = bool(model and self.model_dir and (self.model_dir / "definition").is_dir())
         if both:
             shutil.copytree(self.model_dir / "definition", dest / "model")
         self.timeline_add("both" if both else "report", dest.name, label)
         backups = sorted(d for d in self.backup_root.iterdir() if d.is_dir() and (d / "definition").is_dir())
-        for old in backups[:-40]:
-            shutil.rmtree(old, ignore_errors=True)
+        if len(backups) > 40:
+            for old in backups[:-40]:
+                shutil.rmtree(old, ignore_errors=True)
+            self._prune_blobs()
+        self.last_backup = dest.name
         return dest.name
+
+    def differs_from_backup(self, backup_id: str) -> bool:
+        """True if the report definition or its resource files are not what they were at this backup."""
+        src = self.backup_root / backup_id / "definition"
+        a = {f.relative_to(src).as_posix(): f for f in src.rglob("*") if f.is_file()}
+        b = {f.relative_to(self.definition).as_posix(): f for f in self.definition.rglob("*") if f.is_file()}
+        if a.keys() != b.keys() or any(a[k].read_bytes() != b[k].read_bytes() for k in a):
+            return True
+        mf = self.backup_root / backup_id / "resources.json"
+        if mf.is_file():
+            manifest = json.loads(mf.read_text(encoding="utf-8"))
+            now = {}
+            for top in RESOURCE_DIRS:
+                root = self.report_dir / top
+                if root.is_dir():
+                    now.update({f.relative_to(self.report_dir).as_posix(): f for f in root.rglob("*") if f.is_file()})
+            if now.keys() != manifest.keys():
+                return True
+            import hashlib
+            return any(hashlib.sha1(now[k].read_bytes()).hexdigest() != h for k, h in manifest.items())
+        return False
+
+    def drop_backup(self, backup_id: str) -> None:
+        """Forget a backup taken for an edit that then failed (and was undone): it is not an undo point."""
+        shutil.rmtree(self.backup_root / backup_id, ignore_errors=True)
+        tl = self.backup_root / "timeline.jsonl"
+        try:
+            lines = tl.read_text(encoding="utf-8").splitlines()
+            keep = [ln for ln in lines if f'"id": "{backup_id}"' not in ln]
+            if len(keep) != len(lines):
+                tl.write_text("".join(ln + "\n" for ln in keep), encoding="utf-8")
+        except OSError:
+            pass
+        if getattr(self, "last_backup", None) == backup_id:
+            self.last_backup = None
 
     def list_backups(self) -> list[str]:
         if not self.backup_root.is_dir():
@@ -402,6 +575,7 @@ class ReportProject:
         safety = self.backup("before-rollback")
         shutil.rmtree(self.definition)
         shutil.copytree(src, self.definition)
+        self._restore_resources(self.backup_root / backup_id)
         self._schemas = None
         return safety
 
@@ -426,7 +600,45 @@ class ReportProject:
                     return {"kind": hit[1]["kind"], "dataType": hit[1]["dataType"], "table": t[0], "name": hit[0]}
             return None
 
+        def known() -> dict[str, tuple[str, dict[str, str]]]:
+            """Every table and field the model files or the live model know (the union, so a file that is a step
+            behind the live model never makes a real field look missing). Empty when neither can be read."""
+            out: dict[str, tuple[str, dict[str, str]]] = {}
+            for tl, (t, cols) in lower.items():
+                out[tl] = (t, {nl: n for nl, (n, _info) in cols.items()})
+            if live is not None and hasattr(live, "known"):
+                try:
+                    for tl, (t, cols) in live.known().items():
+                        merged = out.setdefault(tl, (t, {}))
+                        merged[1].update(cols)
+                except Exception:
+                    pass
+            return out
+
+        resolve.known = known
         return resolve
+
+    @staticmethod
+    def check_field(resolver: Resolver, table: str, name: str) -> None:
+        """Refuse a field the model does not have (instead of writing a visual that shows an error in Desktop).
+        Nothing is refused when the model can't be read at all (no model folder and no connection)."""
+        known_fn = getattr(resolver, "known", None)
+        known = known_fn() if known_fn else {}
+        if not known:
+            return
+        import difflib
+        t = known.get(table.lower())
+        if t is None:
+            near = difflib.get_close_matches(table, [x[0] for x in known.values()], n=3, cutoff=0.6)
+            raise ReportError(f"Field not found: table {table!r} is not in the model."
+                              + (f" Did you mean {near}?" if near else "")
+                              + f" Tables: {sorted(x[0] for x in known.values())}")
+        if name.lower() not in t[1]:
+            names = sorted(t[1].values())
+            near = difflib.get_close_matches(name, names, n=3, cutoff=0.6)
+            raise ReportError(f"Field not found: {t[0]}[{name}] is not a column or measure of {t[0]}."
+                              + (f" Did you mean {near}?" if near else "")
+                              + f" {t[0]} has: {names[:40]}")
 
     def field_expr(self, spec: str, resolver: Resolver, role: Optional[str] = None) -> tuple[dict, str, str]:
         """Returns (field expression, queryRef, nativeQueryRef) for 'Table[Field]' or 'Sum(Table[Col])'."""
@@ -435,6 +647,8 @@ class ReportProject:
             raise ReportError(f"Bad field {spec!r}. Use 'Table[Column]', 'Table[Measure]' or 'Sum(Table[Column])'.")
         agg, table, name = m.group("agg"), m.group("table").strip(), m.group("name").strip()
         info = resolver(table, name) or {}
+        if not info:
+            self.check_field(resolver, table, name)
         table = info.get("table", table)
         name = info.get("name", name)
         kind = info.get("kind", "column")
@@ -519,9 +733,49 @@ class ReportProject:
     def get_visual_json(self, page: str, visual: str) -> dict:
         return read_json(self._visual_path(self.resolve_page(page), visual))
 
+    # ------------------------------------------------------------ checks
+
+    def custom_visual_types(self) -> set[str]:
+        """Custom visual types this report can show: installed packages and AppSource visuals it lists."""
+        try:
+            rj = read_json(self.definition / "report.json")
+        except Exception:
+            return set()
+        out = {pkg.get("name") for pkg in rj.get("resourcePackages", []) if pkg.get("type") == "CustomVisual"}
+        out |= set(rj.get("publicCustomVisuals", []) or [])
+        return {x for x in out if x}
+
+    def check_visual_type(self, visual_type: str) -> str:
+        """The visual type as Desktop spells it; refuses one Desktop would show as 'can't display this visual'."""
+        known = BUILTIN_TYPES | self.custom_visual_types()
+        if visual_type in known:
+            return visual_type
+        same = [k for k in known if k.lower() == str(visual_type).lower()]
+        if len(same) == 1:
+            return same[0]
+        import difflib
+        near = difflib.get_close_matches(str(visual_type), sorted(known), n=3, cutoff=0.5)
+        raise ReportError(f"INVALID_ARGUMENT: unknown visual type {visual_type!r}."
+                          + (f" Did you mean {near}?" if near else "")
+                          + " See visual(action='types') for built-in types; a custom visual must be installed first "
+                            "(custom_visual(action='install')).")
+
+    def check_page_name(self, display_name: str, except_page: Optional[str] = None) -> None:
+        """Two pages with the same name can't be told apart (tabs, page= arguments, drill-through)."""
+        meta = self._pages_meta()
+        for pid in meta.get("pageOrder", []):
+            if pid == except_page:
+                continue
+            if self._page_display(pid).strip().lower() == str(display_name).strip().lower():
+                raise ReportError(f"NAME_CONFLICT: a page named {self._page_display(pid)!r} already exists. "
+                                  "Pick another name, or change that page instead.")
+
     # ------------------------------------------------------------ pages
 
     def add_page(self, display_name: str, width: int = 1280, height: int = 720, position: Optional[int] = None) -> str:
+        if not str(display_name or "").strip():
+            raise ReportError("INVALID_ARGUMENT: display_name must not be empty.")
+        self.check_page_name(display_name)
         pid = new_id()
         write_json(self.pages_dir / pid / "page.json", {
             "$schema": self.schemas()["page"], "name": pid, "displayName": display_name,
@@ -541,7 +795,10 @@ class ReportProject:
         pid = self.resolve_page(page)
         pj = self.pages_dir / pid / "page.json"
         p = read_json(pj)
+        if background:
+            background = hex_color(background, "background_color")   # checked before anything is changed
         if display_name:
+            self.check_page_name(display_name, except_page=pid)
             p["displayName"] = display_name
         if width:
             p["width"] = width
@@ -553,7 +810,14 @@ class ReportProject:
             else:
                 p.pop("visibility", None)
         if background:
-            p.setdefault("objects", {})["background"] = [{"properties": {"color": solid(background), "transparency": lit(0.0)}}]
+            # change the colour only: the page's background image (and its scaling) stay as they are
+            entries = p.setdefault("objects", {}).setdefault("background", [])
+            props = next((e.setdefault("properties", {}) for e in entries if "selector" not in e), None)
+            if props is None:
+                entries.insert(0, {"properties": {}})
+                props = entries[0]["properties"]
+            props["color"] = solid(background)
+            props.setdefault("transparency", lit(0.0))
         write_json(pj, p)
         return p
 
@@ -583,6 +847,7 @@ class ReportProject:
 
     def duplicate_page(self, page: str, new_display_name: str) -> str:
         pid = self.resolve_page(page)
+        self.check_page_name(new_display_name)
         nid = new_id()
         shutil.copytree(self.pages_dir / pid, self.pages_dir / nid)
         pj = self.pages_dir / nid / "page.json"
@@ -618,10 +883,15 @@ class ReportProject:
                    title: Optional[str] = None, sort_by: Optional[str] = None, sort_descending: bool = True,
                    slicer_mode: Optional[str] = None) -> tuple[str, list[str]]:
         pid = self.resolve_page(page)
+        visual_type = self.check_visual_type(visual_type)
         vid = new_id()
         qs, warnings = self.build_query_state(visual_type, fields or {}, resolver)
         if x is None or y is None:
-            x, y = self._free_spot(pid, width, height)
+            x, y, width, height, note = self.place(pid, width, height, x, y)
+            if note:
+                warnings.append(note)
+        else:
+            warnings += self._bounds_warning(pid, x, y, width, height)
         z = self._next_z(pid)
         visual: dict[str, Any] = {"visualType": visual_type}
         if qs:
@@ -664,6 +934,14 @@ class ReportProject:
         }
         write_json(self.pages_dir / pid / "visuals" / vid / "visual.json", doc)
         return vid
+
+    @staticmethod
+    def textbox_fit_warning(paragraphs: list, width: float, height: float) -> Optional[str]:
+        need = text_height(paragraphs, width)
+        if need > height + 0.5:
+            return (f"The text needs about {int(need)} px of height but the box is {int(height)} px: it will be cut "
+                    f"off. Make the box at least {int(need + 4)} px high, or use a smaller font_size.")
+        return None
 
     def set_visual_fields(self, page: str, visual: str, fields: dict, resolver: Resolver, replace: bool = True) -> list[str]:
         vp = self._visual_path(self.resolve_page(page), visual)
@@ -713,6 +991,7 @@ class ReportProject:
         shutil.rmtree(vp.parent)
 
     def change_visual_type(self, page: str, visual: str, visual_type: str) -> list[str]:
+        visual_type = self.check_visual_type(visual_type)
         vp = self._visual_path(self.resolve_page(page), visual)
         d = read_json(vp)
         d["visual"]["visualType"] = visual_type
@@ -731,6 +1010,10 @@ class ReportProject:
                       border: Optional[str] = None, data_color: Optional[str] = None,
                       data_labels: Optional[bool] = None, legend: Optional[str] = None,
                       font_color: Optional[str] = None) -> dict:
+        font_color = hex_color(font_color, "font_color") if font_color else font_color
+        background = hex_color(background, "background") if background else background
+        border = hex_color(border, "border") if border else border
+        data_color = hex_color(data_color, "data_color") if data_color else data_color
         vp = self._visual_path(self.resolve_page(page), visual)
         d = read_json(vp)
         v = d.setdefault("visual", {})
@@ -789,20 +1072,53 @@ class ReportProject:
         doc["name"] = vp.parent.name
         write_json(vp, doc)
 
-    def _free_spot(self, pid: str, w: float, h: float) -> tuple[float, float]:
+    def _free_spot(self, pid: str, w: float, h: float) -> Optional[tuple[float, float]]:
+        """Top-left of a w x h gap on the page that overlaps nothing, or None if there is none."""
         pw, ph = self._page_size(pid)
+        if w > pw - 20 or h > ph - 20:
+            return None
         rects = []
         for vj in (self.pages_dir / pid / "visuals").glob("*/visual.json"):
-            p = read_json(vj).get("position", {})
+            d = read_json(vj)
+            if d.get("parentGroupName"):
+                continue   # a grouped visual's position is relative to its group
+            p = d.get("position", {})
             rects.append((p.get("x", 0), p.get("y", 0), p.get("width", 0), p.get("height", 0)))
         step = 10
-        for yy in range(10, int(max(ph - h, 10)) + 1, step):
-            for xx in range(10, int(max(pw - w, 10)) + 1, step):
+        for yy in range(10, int(ph - h - 10) + 1, step):
+            for xx in range(10, int(pw - w - 10) + 1, step):
                 if all(xx + w + 10 <= rx or rx + rw + 10 <= xx or yy + h + 10 <= ry or ry + rh + 10 <= yy
                        for rx, ry, rw, rh in rects):
                     return float(xx), float(yy)
-        bottom = max((ry + rh for _, ry, _, rh in rects), default=0)
-        return 10.0, float(bottom + 10)
+        return None
+
+    def place(self, pid: str, w: float, h: float, x: Optional[float] = None,
+              y: Optional[float] = None) -> tuple[float, float, float, float, Optional[str]]:
+        """Where a new visual goes when no position was given: a free spot of the asked size, else of a smaller
+        size; on a full page it goes over the others but stays ON the page, with a note saying so.
+        Returns (x, y, width, height, note)."""
+        pw, ph = self._page_size(pid)
+        for f in (1.0, 0.75, 0.5):
+            # the asked size first; smaller only when it doesn't fit (never below 120x80 when shrinking)
+            ww, hh = (float(w), float(h)) if f == 1.0 else (max(min(w, 120.0), w * f), max(min(h, 80.0), h * f))
+            spot = self._free_spot(pid, ww, hh)
+            if spot:
+                note = None if f == 1.0 else (f"No free space for {w:g}x{h:g} on this page: made it {ww:g}x{hh:g} "
+                                             "to fit a gap. Resize it with visual(action='move') if needed.")
+                return spot[0], spot[1], ww, hh, note
+        ww, hh = min(w, pw - 20), min(h, ph - 20)
+        xx = min(max(0.0, x), pw - ww) if x is not None else max(10.0, pw - ww - 10)
+        yy = min(max(0.0, y), ph - hh) if y is not None else max(10.0, ph - hh - 10)
+        return float(xx), float(yy), float(ww), float(hh), (
+            f"The page is full: the visual was placed over other visuals at x={xx:g}, y={yy:g}. Make room "
+            "(page(action='auto_layout'), visual(action='move')) or put it on another page.")
+
+    def _bounds_warning(self, pid: str, x: float, y: float, w: float, h: float) -> list[str]:
+        pw, ph = self._page_size(pid)
+        if x < 0 or y < 0 or x + w > pw + 0.5 or y + h > ph + 0.5:
+            return [f"The visual ({x:g},{y:g} {w:g}x{h:g}) reaches outside the {pw}x{ph} page: part of it won't "
+                    "be visible."]
+        return []
 
     def auto_layout(self, page: str, columns: int = 2, margin: int = 16, header_height: int = 0) -> list[dict]:
         """Grid layout of all non-textbox visuals; slicers form a row at the top."""
@@ -849,49 +1165,102 @@ class ReportProject:
 
     # ------------------------------------------------------------ filters
 
-    def add_filter(self, scope: str, field: str, resolver: Resolver, values: Optional[list] = None,
-                   exclude: bool = False, operator: Optional[str] = None, value: Any = None,
-                   page: Optional[str] = None, visual: Optional[str] = None) -> str:
+    @staticmethod
+    def typed_value(value: Any, data_type: Optional[str], field: str) -> Any:
+        """A filter value converted to the column's type, so the literal matches what the column holds (a text
+        literal on a number column matches nothing and Desktop shows the visual empty). Unknown type: as given."""
+        dt = (data_type or "").lower()
+        if dt in ("int64", "double", "decimal", "currency"):
+            if isinstance(value, bool):
+                raise ReportError(f"INVALID_ARGUMENT: {field} holds numbers; got {value!r}.")
+            if isinstance(value, (int, float)):
+                num = value
+            else:
+                try:
+                    num = float(str(value).strip().replace(",", ""))
+                except ValueError:
+                    raise ReportError(f"INVALID_ARGUMENT: {field} holds numbers; {value!r} is not a number.") from None
+            if dt == "int64" and float(num).is_integer():
+                return int(num)
+            return float(num)
+        if dt == "boolean":
+            if isinstance(value, bool):
+                return value
+            s = str(value).strip().lower()
+            if s in ("true", "1", "yes"):
+                return True
+            if s in ("false", "0", "no"):
+                return False
+            raise ReportError(f"INVALID_ARGUMENT: {field} is true/false; got {value!r}.")
+        if dt in ("datetime", "date"):
+            import datetime as _dt
+            s = str(value).strip()
+            for fmt in ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M"):
+                try:
+                    return _DateLit(_dt.datetime.strptime(s, fmt))
+                except ValueError:
+                    continue
+            raise ReportError(f"INVALID_ARGUMENT: {field} holds dates; give {value!r} as 'YYYY-MM-DD'.")
+        if dt == "string":
+            return str(value)
+        return value
+
+    def make_filter(self, scope: str, field: str, resolver: Resolver, values: Optional[list] = None,
+                    exclude: bool = False, operator: Optional[str] = None, value: Any = None,
+                    page: Optional[str] = None, visual: Optional[str] = None) -> tuple[dict, Path, dict]:
+        """Check a filter and build it, without writing anything. Returns (filter, target file, field info)."""
         m = FIELD_RE.match(field)
         if not m or m.group("agg"):
-            raise ReportError("Filter field must be 'Table[Column]'.")
+            raise ReportError("INVALID_ARGUMENT: Filter field must be 'Table[Column]'.")
         info = resolver(m.group("table").strip(), m.group("name").strip()) or {}
+        if not info:
+            self.check_field(resolver, m.group("table").strip(), m.group("name").strip())
         table = info.get("table", m.group("table").strip())
         name = info.get("name", m.group("name").strip())
         if info.get("kind") == "measure":
-            raise ReportError("Filter on a column; measure filters are visual-level 'Advanced' filters, not supported here yet.")
+            raise ReportError("INVALID_ARGUMENT: Filter on a column; measure filters are visual-level 'Advanced' "
+                              "filters, not supported here yet.")
+        target = self._filter_target(scope, page, visual)
+        label = f"{table}[{name}]"
         col_src = {"Column": {"Expression": {"SourceRef": {"Source": "t"}}, "Property": name}}
         field_ref = {"Column": {"Expression": {"SourceRef": {"Entity": table}}, "Property": name}}
         if values:
-            cond = {"In": {"Expressions": [col_src], "Values": [[lit(v)["expr"]] for v in values]}}
+            if not isinstance(values, (list, tuple)):
+                values = [values]
+            typed = [self.typed_value(v, info.get("dataType"), label) for v in values]
+            cond = {"In": {"Expressions": [col_src], "Values": [[_lit_expr(v)] for v in typed]}}
             if exclude:
                 cond = {"Not": {"Expression": cond}}
             ftype = "Categorical"
         elif operator:
             kinds = {"=": 0, ">": 1, ">=": 2, "<": 3, "<=": 4}
             if operator not in kinds:
-                raise ReportError(f"operator must be one of {list(kinds)}")
-            cond = {"Comparison": {"ComparisonKind": kinds[operator], "Left": col_src, "Right": lit(value)["expr"]}}
+                raise ReportError(f"INVALID_ARGUMENT: operator must be one of {list(kinds)}")
+            if value is None:
+                raise ReportError("INVALID_ARGUMENT: operator needs a value.")
+            typed = [self.typed_value(value, info.get("dataType"), label)]
+            cond = {"Comparison": {"ComparisonKind": kinds[operator], "Left": col_src, "Right": _lit_expr(typed[0])}}
             ftype = "Advanced"
         else:
-            raise ReportError("Give either values=[...] or operator + value.")
-        fid = new_id()
+            raise ReportError("INVALID_ARGUMENT: Give either values=[...] or operator + value.")
         flt = {
-            "name": fid, "field": field_ref, "type": ftype, "howCreated": "User",
+            "name": new_id(), "field": field_ref, "type": ftype, "howCreated": "User",
             "filter": {"Version": 2, "From": [{"Name": "t", "Entity": table, "Type": 0}], "Where": [{"Condition": cond}]},
         }
-        if scope == "report":
-            target = self.definition / "report.json"
-        elif scope == "page":
-            target = self.pages_dir / self.resolve_page(page or "") / "page.json"
-        elif scope == "visual":
-            target = self._visual_path(self.resolve_page(page or ""), visual or "")
-        else:
-            raise ReportError("scope must be report, page or visual")
+        return flt, target, {"table": table, "name": name, "dataType": info.get("dataType"), "values": typed,
+                             "categorical": bool(values)}
+
+    def write_filter(self, flt: dict, target: Path) -> str:
         d = read_json(target)
         d.setdefault("filterConfig", {}).setdefault("filters", []).append(flt)
         write_json(target, d)
-        return fid
+        return flt["name"]
+
+    def add_filter(self, scope: str, field: str, resolver: Resolver, values: Optional[list] = None,
+                   exclude: bool = False, operator: Optional[str] = None, value: Any = None,
+                   page: Optional[str] = None, visual: Optional[str] = None) -> str:
+        flt, target, _info = self.make_filter(scope, field, resolver, values, exclude, operator, value, page, visual)
+        return self.write_filter(flt, target)
 
     def list_filters(self, scope: str, page: Optional[str] = None, visual: Optional[str] = None) -> list[dict]:
         target = self._filter_target(scope, page, visual)
@@ -921,7 +1290,89 @@ class ReportProject:
             return self.pages_dir / self.resolve_page(page or "") / "page.json"
         if scope == "visual":
             return self._visual_path(self.resolve_page(page or ""), visual or "")
-        raise ReportError("scope must be report, page or visual")
+        raise ReportError("INVALID_ARGUMENT: scope must be report, page or visual")
+
+    # ------------------------------------------------------------ renames
+
+    def rename_references(self, kind: str, table: str, old: str, new: str, write: bool = True) -> list[str]:
+        """Point every visual, filter, sort and bookmark that uses the old name at the new one (a rename in the
+        model does not reach the report files: the visuals would show 'something's wrong with fields').
+        kind: measure | column | table (for a table, `table` is its old name). Returns the files that use it."""
+        t_low, o_low = table.lower(), old.lower()
+
+        def entity(expr: Any, aliases: dict) -> Optional[str]:
+            sr = (expr or {}).get("SourceRef", {}) if isinstance(expr, dict) else {}
+            if "Entity" in sr:
+                return sr["Entity"]
+            return aliases.get(sr.get("Source"))
+
+        def fix_str(s: str) -> str:
+            # these strings are exactly 'Table.Name' or 'Agg(Table.Name)': anchor on both ends, so 'Big Sales.x'
+            # or 'Sales.Total Sales YTD' are never touched by a rename of Sales / Total Sales
+            if kind == "table":
+                return re.sub(r"(^|\()" + re.escape(table) + r"\.", lambda m: m.group(1) + new + ".", s, flags=re.I)
+            return re.sub(r"(^|\()" + re.escape(table) + r"\." + re.escape(old) + r"(?=$|\))",
+                          lambda m: m.group(1) + table + "." + new, s, flags=re.I)
+
+        def walk(node: Any, aliases: dict) -> tuple[Any, int]:
+            n = 0
+            if isinstance(node, list):
+                out = []
+                for x in node:
+                    y, k = walk(x, aliases)
+                    out.append(y)
+                    n += k
+                return out, n
+            if not isinstance(node, dict):
+                return node, 0
+            if isinstance(node.get("From"), list):
+                aliases = {**aliases, **{f.get("Name"): f.get("Entity") for f in node["From"] if isinstance(f, dict)}}
+            out = {}
+            for k, v in node.items():
+                if kind == "table" and k == "Entity" and isinstance(v, str) and v.lower() == t_low:
+                    out[k] = new
+                    n += 1
+                    continue
+                if isinstance(v, str) and k in ("queryRef", "metadata", "queryName"):
+                    nv = fix_str(v)
+                    n += nv != v
+                    out[k] = nv
+                    continue
+                y, c = walk(v, aliases)
+                out[k] = y
+                n += c
+            # date hierarchies name their column in PropertyVariationSource
+            wants = ("Measure",) if kind == "measure" else ("Column", "PropertyVariationSource") if kind == "column" else ()
+            for want in wants:
+                ref = out.get(want)
+                if isinstance(ref, dict):
+                    ent = entity(ref.get("Expression"), aliases)
+                    if str(ref.get("Property", "")).lower() == o_low and (ent or "").lower() == t_low:
+                        out[want] = {**ref, "Property": new}
+                        n += 1
+            # a projection's display name defaults to the field's own name: follow the rename (this projection only)
+            fld = out.get("field")
+            nq = out.get("nativeQueryRef")
+            if kind != "table" and isinstance(fld, dict) and isinstance(nq, str) and nq.lower() == o_low:
+                ref = fld.get("Measure" if kind == "measure" else "Column")
+                if (isinstance(ref, dict) and str(ref.get("Property", "")) == new
+                        and (entity(ref.get("Expression"), aliases) or "").lower() == t_low):
+                    out["nativeQueryRef"] = new
+                    n += 1
+            return out, n
+
+        touched = []
+        for f in sorted(self.definition.rglob("*.json")):
+            try:
+                d = read_json(f)
+            except Exception:
+                continue
+            nd, n = walk(d, {})
+            if n:
+                touched.append(f.relative_to(self.definition).as_posix())
+                if write:
+                    write_json(f, nd)
+        return touched
 
     # ------------------------------------------------------------ validation
 

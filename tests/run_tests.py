@@ -184,7 +184,7 @@ def t_io(tmp: Path, copy: Path):
         return 1
     assert rpt._retry_io(flaky, "f") == 1 and n["c"] == 3
     s.set_project(str(copy))
-    lock = copy.parent / s.LOCK_NAME
+    lock = s._lock_path(s.S.project)
     other = psutil.Process(os.getpid()).parent().pid   # another running process holds the lock
     lock.write_text(json.dumps({"pid": other, "at": time.time()}))
     try:
@@ -331,6 +331,212 @@ def t_new(tmp: Path, copy: Path):
     return f"{len(tl)} timeline points"
 
 
+@test("scenario fixes: bad input refused, failed edits leave nothing, backups keep images, renames reach visuals")
+def t_fixes(tmp: Path, copy: Path):
+    from pbi_bridge import errors, report as rpt, server as s
+    from pbi_bridge.design import design_findings, layout_page
+
+    def fails(tool: str, args: dict, *want: str) -> str:
+        try:
+            call(tool, args)
+        except Exception as e:   # noqa: BLE001
+            for w in want:
+                assert w in str(e), (tool, w, str(e)[:400])
+            return str(e)
+        raise AssertionError(f"{tool} {args} was accepted")
+
+    call("project", {"action": "set", "pbip_path": str(copy)})
+    p = s.S.project
+    pid = p._pages_meta()["pageOrder"][0]
+    page = p._page_display(pid)
+    pj = p.pages_dir / pid / "page.json"
+
+    def undo_state():
+        return sorted(p.list_backups()), len(p.timeline())
+
+    # colours
+    assert rpt.hex_color("#abc") == "#AABBCC" and rpt.hex_color("1f77b4") == "#1F77B4"
+    # every visual type of Desktop's own theme is known (else valid visuals would be refused)
+    theme = json.loads((ROOT / "tests" / "base_theme_CY26SU07.json").read_text(encoding="utf-8-sig"))
+    missing = set(theme["visualStyles"]) - {"*", "page", "group"} - rpt.BUILTIN_TYPES
+    assert not missing, missing
+    # page background: the colour changes, the background image stays; a bad colour changes nothing
+    d = rpt.read_json(pj)
+    img = {"image": {"name": rpt.lit("bg.png"), "url": {"expr": {"ResourcePackageItem": {
+        "PackageName": "RegisteredResources", "PackageType": 1, "ItemName": "bg.png"}}}}}
+    d.setdefault("objects", {})["background"] = [{"properties": {**img, "transparency": rpt.lit(20.0)}}]
+    rpt.write_json(pj, d)
+    res = p.report_dir / "StaticResources" / "RegisteredResources" / "bg.png"
+    res.parent.mkdir(parents=True, exist_ok=True)
+    res.write_bytes(b"PNG-1")
+    before = undo_state()
+    fails("page", {"action": "update", "page": page, "background_color": "reddish"}, "[INVALID_ARGUMENT]")
+    assert undo_state() == before, "a refused edit left an undo point"
+    call("page", {"action": "update", "page": page, "background_color": "#112233"})
+    props = rpt.read_json(pj)["objects"]["background"][0]["properties"]
+    assert "image" in props and props["transparency"] == rpt.lit(20.0), props
+    assert "#112233" in json.dumps(props["color"]), props
+    # backups keep resource files: an undo brings a deleted image back and removes one added since
+    b = p.backup("t-res")
+    res.unlink()
+    extra_file = res.parent / "later.png"
+    extra_file.write_bytes(b"x")
+    p.restore_report_definition(b)
+    assert res.read_bytes() == b"PNG-1" and not extra_file.exists()
+    res.write_bytes(b"PNG-2")
+    p.rollback(b)
+    assert res.read_bytes() == b"PNG-1"
+    p.drop_backup(b)
+    assert b not in p.list_backups() and all(e["id"] != b for e in p.timeline())
+    # pages: no duplicate names
+    fails("page", {"action": "add", "display_name": page.upper()}, "[NAME_CONFLICT]")
+    # visuals: unknown field / type refused, nothing left behind
+    before = undo_state()
+    n_vis = len(list((p.pages_dir / pid / "visuals").glob("*/visual.json")))
+    fails("visual", {"action": "add", "page": page, "visual_type": "clusteredColumnChart",
+                     "fields": {"Category": ["Sales[Prodcut]"], "Y": ["Sales[Total Sales]"]}},
+          "[NOT_FOUND]", "Did you mean", "Product")
+    fails("visual", {"action": "add", "page": page, "visual_type": "barChartt", "fields": {}},
+          "[INVALID_ARGUMENT]", "barChart")
+    assert undo_state() == before, "a failed edit left an undo point"
+    assert len(list((p.pages_dir / pid / "visuals").glob("*/visual.json"))) == n_vis
+    # placement without a position stays on the page, even when the page is full
+    pw, ph = p._page_size(pid)
+    for _ in range(6):
+        r = call_json("visual", {"action": "add", "page": page, "visual_type": "CLUSTEREDCOLUMNCHART",
+                                 "width": 600, "height": 400,
+                                 "fields": {"Category": ["Sales[Product]"], "Y": ["Sales[Total Sales]"]}})
+        v = rpt.read_json(p._visual_path(pid, r["visual"]))
+        pos = v["position"]
+        assert v["visual"]["visualType"] == "clusteredColumnChart"
+        assert pos["x"] >= 0 and pos["y"] >= 0 and pos["x"] + pos["width"] <= pw and pos["y"] + pos["height"] <= ph, pos
+    # filters: value types follow the column
+    fails("filter", {"action": "add", "scope": "page", "page": page, "field": "Sales[Amount]", "operator": ">",
+                     "value": "abc"}, "[INVALID_ARGUMENT]", "number")
+    fails("filter", {"action": "add", "scope": "page", "page": page, "field": "Sales[Regoin]", "values": ["West"]},
+          "[NOT_FOUND]")
+    r = call_json("filter", {"action": "add", "scope": "page", "page": page, "field": "Sales[Amount]",
+                             "operator": ">=", "value": "100"})
+    flt = next(f for f in rpt.read_json(pj)["filterConfig"]["filters"] if f["name"] == r["filter"])
+    assert flt["filter"]["Where"][0]["Condition"]["Comparison"]["Right"] == {"Literal": {"Value": "100L"}}, flt
+    # renames never touch look-alike names: a measure 'Total Sales PY', a table 'Big Sales'
+    look = p.pages_dir / pid / "visuals" / "lookalike" / "visual.json"
+    def proj(ent, kind, prop):
+        return {"field": {kind: {"Expression": {"SourceRef": {"Entity": ent}}, "Property": prop}},
+                "queryRef": f"{ent}.{prop}", "nativeQueryRef": prop}
+    rpt.write_json(look, {"name": "lookalike", "position": {"x": 0, "y": 0, "width": 10, "height": 10},
+                          "visual": {"visualType": "tableEx", "query": {"queryState": {"Values": {"projections": [
+                              proj("Sales", "Measure", "Total Sales PY"), proj("Big Sales", "Column", "Amount"),
+                              proj("Customers", "Column", "Region")]}}}}})
+    keep_look = look.read_text(encoding="utf-8")
+    p.rename_references("measure", "Sales", "Total Sales", "Revenue")
+    assert look.read_text(encoding="utf-8") == keep_look, "measure rename touched 'Total Sales PY'"
+    p.rename_references("column", "Sales", "Region", "Area")
+    assert look.read_text(encoding="utf-8") == keep_look, "column rename touched Customers[Region]"
+    p.rename_references("table", "Sales", "Sales", "Orders")
+    t = look.read_text(encoding="utf-8")
+    assert "Big Sales.Amount" in t and "Big Orders" not in t and "Orders.Total Sales PY" in t, t
+    p.rename_references("table", "Orders", "Orders", "Sales")
+    p.rename_references("column", "Sales", "Area", "Region")
+    p.rename_references("measure", "Sales", "Revenue", "Total Sales")
+    assert look.read_text(encoding="utf-8") == keep_look
+    shutil.rmtree(look.parent)
+    # renames reach visuals, filters and sorts
+    used = p.rename_references("measure", "Sales", "Total Sales", "Revenue")
+    txt = " ".join((p.definition / f).read_text(encoding="utf-8") for f in used)
+    assert used and '"Revenue"' in txt and "Sales.Revenue" in txt and "Total Sales" not in txt, used
+    p.rename_references("measure", "Sales", "Revenue", "Total Sales")
+    used = p.rename_references("column", "Sales", "Amount", "Value")
+    assert any("page.json" in f for f in used), used   # the filter above
+    assert not p.rename_references("column", "Sales", "Amount", "Value", write=False)
+    p.rename_references("column", "Sales", "Value", "Amount")
+    used = p.rename_references("table", "Sales", "Sales", "Orders")
+    allj = " ".join(f.read_text(encoding="utf-8") for f in p.definition.rglob("*.json"))
+    assert '"Entity": "Sales"' not in allj and "Orders.Product" in allj, used
+    p.rename_references("table", "Orders", "Orders", "Sales")
+    # text that doesn't fit its box
+    para = [{"textRuns": [{"value": "Sales overview", "textStyle": {"fontSize": "20pt", "fontWeight": "bold"}}]}]
+    assert rpt.ReportProject.textbox_fit_warning(para, 600, 40) and not rpt.ReportProject.textbox_fit_warning(para, 600, 60)
+    r = call_json("visual", {"action": "add_textbox", "page": page, "text": "Sales overview", "x": 10, "y": 650,
+                             "height": 40, "font_size": 20})
+    assert r.get("warnings") and "cut" in r["warnings"][0], r
+    assert any(f["issue"] == "text box text is cut off" for f in design_findings(p, pid))
+    # edit_report: a failed step changes nothing; all_or_nothing undoes the whole batch
+    before = undo_state()
+    out = call_json("edit_report", {"reopen": False, "steps": [
+        {"tool": "page", "action": "add", "args": {"display_name": "Batch A"}},
+        {"tool": "visual", "action": "add", "args": {"page": "Batch A", "visual_type": "card",
+                                                       "fields": {"Values": ["Sales[Nope]"]}}}]})
+    assert not out["ok"] and out["steps"][0]["ok"] and not out["steps"][1]["ok"], out
+    assert "[NOT_FOUND]" in out["steps"][1]["error"] and "list_visuals" not in out["steps"][1]["error"]
+    names = [p._page_display(x) for x in p._pages_meta()["pageOrder"]]
+    assert "Batch A" in names
+    pages_before = list(p._pages_meta()["pageOrder"])
+    backups_before = sorted(p.list_backups())
+    out = call_json("edit_report", {"reopen": False, "all_or_nothing": True, "steps": [
+        {"tool": "page", "action": "add", "args": {"display_name": "Batch B"}},
+        {"tool": "page", "action": "add", "args": {"display_name": "Batch B"}}]})
+    assert out.get("undone") and list(p._pages_meta()["pageOrder"]) == pages_before, out
+    leftover = set(p.list_backups()) - set(backups_before)
+    assert all("add-page" not in x for x in leftover), leftover   # failed/undone steps leave no undo points
+    # layout: cards keep their height, a list slicer is not squeezed into the 56 px bar, tables get rows
+    lay = layout_page(p, page, "dashboard")
+    assert "placed" in lay and "warnings" in lay
+    for it in lay["placed"]:
+        if it["visual"] and "slicer" in str(it["visual"]).lower():
+            assert it["height"] > 56, it
+    # a crowded page (4 cards, one of them tall; a horizontal list slicer and a dropdown; 3 charts; a table):
+    # both templates keep every visual on the page and give the table room for rows
+    res = p.make_resolver()
+    crowd = p.add_page("Crowded")
+    for i in range(4):
+        vid, _ = p.add_visual(crowd, "card", {"Values": ["Sales[Total Sales]"]}, res, x=20 + i * 300, y=100,
+                              width=280, height=260 if i == 3 else 100)
+    hs, _ = p.add_visual(crowd, "slicer", {"Values": ["Sales[Region]"]}, res, x=560, y=16, width=500, height=52)
+    hd = rpt.read_json(p._visual_path(crowd, hs))
+    hd["visual"].setdefault("objects", {})["general"] = [
+        {"properties": {"orientation": {"expr": {"Literal": {"Value": "1D"}}}}}]
+    rpt.write_json(p._visual_path(crowd, hs), hd)
+    p.add_visual(crowd, "slicer", {"Values": ["Sales[Product]"]}, res, x=1080, y=16, width=180, height=52,
+                 slicer_mode="Dropdown")
+    for i in range(3):
+        p.add_visual(crowd, "clusteredColumnChart", {"Category": ["Sales[Region]"], "Y": ["Sales[Total Sales]"]},
+                     res, x=20 + i * 420, y=400, width=400, height=200)
+    p.add_visual(crowd, "tableEx", {"Values": ["Sales[Region]", "Sales[Total Sales]"]}, res, x=20, y=620,
+                 width=600, height=90)
+    pw, ph = p._page_size(crowd)
+    for tpl in ("dashboard", "focus"):
+        lay = layout_page(p, crowd, tpl)
+        assert len(lay["placed"]) == 10, (tpl, lay)
+        for it in lay["placed"]:
+            assert it["x"] >= 0 and it["y"] >= 0 and it["x"] + it["width"] <= pw and it["y"] + it["height"] <= ph, (tpl, it)
+            if it["visual"] in ("tableEx",) or "table" in str(it["visual"]).lower():
+                assert it["height"] >= 200, (tpl, it)
+        boxes = [(it["x"], it["y"], it["x"] + it["width"], it["y"] + it["height"]) for it in lay["placed"]]
+        for i, a1 in enumerate(boxes):   # no two visuals overlap
+            for b1 in boxes[i + 1:]:
+                assert a1[2] <= b1[0] or b1[2] <= a1[0] or a1[3] <= b1[1] or b1[3] <= a1[1], (tpl, a1, b1)
+    if True:
+        dash = layout_page(p, crowd, "dashboard")["placed"]
+        tall = [it for it in dash if it["height"] >= 200 and str(it["visual"]).lower() == "card"]
+        assert tall, dash   # the tall card got a chart-sized cell, not a 104 px slot
+    # error codes for what used to be a bare [ERROR]
+    for msg, code in [("Failed to save modifications to the server. Error returned: 'The 'Quantity' measure cannot "
+                       "be created because a column with the same name already exists.", "NAME_CONFLICT"),
+                      ("There are ambiguous paths between 'Sales' and 'Region'", "AMBIGUOUS_PATH"),
+                      ("Either the user does not have permission to access the referenced mining model", "BAD_QUERY"),
+                      ("No item 'Atlantis' in that slicer.", "NOT_FOUND"),
+                      ("preset must be one of ['dark']", "INVALID_ARGUMENT"),
+                      ("MdxScript(Model) (1, 23) Calculation error in measure 'Sales'[x]", "DAX_ERROR"),
+                      ("Sales has no partition.", "NOT_FOUND")]:
+        assert errors.explain(RuntimeError(msg)).startswith(f"[{code}]"), (msg, errors.explain(RuntimeError(msg)))
+    assert "visual(action='list')" in errors.explain(RuntimeError("Visual not found: x"))
+    fails("run_dax_query", {"query": "SELECT * FROM Sales"}, "[BAD_QUERY]")
+    # no lock file is left in the project after a tool call (success or failure)
+    assert not s._lock_path(p).exists(), "lock left behind"
+    return "colour, background, backups, pages, visuals, placement, filters, renames, text fit, batches, errors"
+
+
 @test("check for updates: version compare, newer / latest / offline (no network used)")
 def t_update(tmp: Path):
     from pbi_bridge import update as u
@@ -372,6 +578,7 @@ def main() -> int:
         t_edit_batch(copy)
         t_io(tmp, copy)
         t_new(tmp, copy)
+        t_fixes(tmp, copy)
         t_update(tmp)
         if "--live" in sys.argv:
             try:

@@ -38,7 +38,7 @@ Workflow:
   1) project(action='set', pbip_path=...) once (project(action='find') searches for it),
   2) plan the whole change, then apply it in ONE edit_report(steps=[{'tool': 'visual', 'action': 'add',
      'args': {...}}, ...]) call: it runs every step, validates and can screenshot a page. If the report is open,
-     Desktop stays open: the bridge saves Desktop's own work, writes the edits, reloads the files in about a second
+     Desktop stays open: the bridge saves Desktop's own work, writes the edits, reloads the files in a few seconds
      (unsaved model changes are kept) and saves again. Do not close and reopen Desktop to apply edits.
   Single report tools also work while the report is open (each reloads Desktop once), so prefer one batch.
   A Desktop that cannot reload files (older version, Desktop Bridge setting off) is closed and reopened instead.
@@ -72,6 +72,7 @@ class State:
     model_edited: dict = {}          # Desktop pid -> True once this bridge changed its model
     unsaved_model: dict = {}         # Desktop pid -> True: model changes made here, not saved yet
     port_pid: dict = {}              # engine port -> Desktop pid
+    edit: Optional[rpt.ReportProject] = None   # project of the report edit in progress (undone if the tool fails)
 
 
 S = State()
@@ -110,8 +111,20 @@ def _pid_of_port(port: Optional[int]) -> Optional[int]:
 
 def _snapshot(label: str) -> Optional[str]:
     """Called before every model edit: lock, remember that the model changed, save a snapshot."""
-    if S.project is not None and S.conn is not None and S.project.name.lower() == S.conn.label.lower():
-        _take_lock(S.project)   # model edits count too: two AI apps must not change the same report at once
+    if S.conn is None:   # not when a connection exists: a lost one must still be reported by the edit itself
+        try:
+            _conn()   # auto-connects to the only open report, as the edit would, so the lock and timeline see it
+        except Exception:
+            pass      # the edit itself reports the connection problem
+    proj = S.project
+    if proj is None and S.conn is not None:
+        try:
+            proj = _project()   # finds the project of the connected report when there is exactly one
+        except Exception:
+            proj = None
+    mine = proj is not None and _conn_is(proj)
+    if mine:
+        _take_lock(proj)   # model edits count too: two AI apps must not change the same report at once
     pid = _pid_of_port(S.conn.port) if S.conn is not None else None
     if pid:
         S.model_edited[pid] = True
@@ -122,9 +135,8 @@ def _snapshot(label: str) -> Optional[str]:
         log.warning("snapshot failed: %s", e)
         return None
     try:
-        p = _project()
-        if p.name.lower() == S.conn.label.lower():
-            p.timeline_add("model", path, label)
+        if mine:
+            proj.timeline_add("model", path, label)
     except Exception:
         pass
     return path
@@ -158,13 +170,19 @@ def _search_projects(name: Optional[str] = None) -> list[str]:
 
 
 LOCK_NAME = ".pbi-bridge.lock"
-LOCK_TTL = 120   # seconds a lock stays valid after the last edit
+LOCK_TTL = 600   # seconds: a lock older than this is stale even if its process still runs (no edit takes this long)
+
+
+def _lock_path(p: rpt.ReportProject) -> Path:
+    """The project's lock: in the project folder, the one place every AI app's bridge sees (an app may keep its
+    own private copy of AppData). It is held for one tool call only and removed when the call ends."""
+    return p.pbip.parent / LOCK_NAME
 
 
 def _take_lock(p: rpt.ReportProject) -> None:
     """Stop two bridge processes (e.g. Claude and Codex at once) from editing the same project at once."""
     import psutil
-    lock = p.pbip.parent / LOCK_NAME
+    lock = _lock_path(p)
     me = os.getpid()
     try:
         other = json.loads(lock.read_text(encoding="utf-8"))
@@ -176,16 +194,25 @@ def _take_lock(p: rpt.ReportProject) -> None:
     except (OSError, ValueError):
         pass
     try:
+        _set_hidden(lock, False)   # Windows refuses to overwrite a hidden file
         lock.write_text(json.dumps({"pid": me, "at": time.time()}), encoding="utf-8")
+        _set_hidden(lock, True)
     except OSError:
         pass
+
+
+def _set_hidden(f: Path, hidden: bool) -> None:
+    if os.name == "nt" and f.exists():
+        import ctypes
+        ctypes.windll.kernel32.SetFileAttributesW(str(f), 0x2 if hidden else 0x80)
 
 
 def _release_lock() -> None:
     try:
         if S.project:
-            lock = S.project.pbip.parent / LOCK_NAME
+            lock = _lock_path(S.project)
             if lock.is_file() and json.loads(lock.read_text(encoding="utf-8")).get("pid") == os.getpid():
+                _set_hidden(lock, False)
                 lock.unlink()
     except Exception:
         pass
@@ -244,7 +271,7 @@ def _remember_load(inst: dict) -> None:
 
 def _live_prepare(p: rpt.ReportProject, inst: dict) -> dict:
     """Before editing the files of a report that is open. Decides how Desktop will pick up the edit:
-    - 'reload' (about a second, Desktop stays open): Desktop's unsaved work is saved first, so nothing is lost;
+    - 'reload' (a few seconds, Desktop stays open): Desktop's unsaved work is saved first, so nothing is lost;
     - 'reopen': when Desktop cannot reload (no bridge, or model objects were added/removed since it loaded the
       files): it is saved (confirmed on disk) and closed now, and opened again after the edit."""
     pid = inst["pid"]
@@ -316,6 +343,8 @@ def _editable() -> rpt.ReportProject:
     if S.batch:
         return p
     S.live = None
+    S.edit = p
+    p.last_backup = None
     inst = _open_instance(p)
     if inst:
         if not desktop.bridge_available(inst["pid"]):
@@ -326,9 +355,24 @@ def _editable() -> rpt.ReportProject:
     return p
 
 
+def _conn_is(p: rpt.ReportProject) -> bool:
+    """The current connection is to this project's report (not another open report)."""
+    if S.conn is None:
+        return False
+    try:
+        inst = _open_instance(p)   # matched by file path where Desktop tells it
+    except Exception:
+        inst = None
+    if inst and inst.get("port"):
+        return inst["port"] == S.conn.port
+    return (S.conn.label or "").strip().lower() == p.name.strip().lower()
+
+
 def _resolver(p: rpt.ReportProject):
+    """Field lookup for report edits: the project's model files, plus the live model when the connected report is
+    this project (another open report's model says nothing about this one's fields)."""
     live = None
-    if S.conn is not None:
+    if _conn_is(p):
         try:
             live = tom.field_resolver(S.conn)
         except Exception:
@@ -337,6 +381,8 @@ def _resolver(p: rpt.ReportProject):
 
 
 def _after_edit(p: rpt.ReportProject, backup_id: str, fields: dict) -> dict:
+    if not S.batch:
+        S.edit = None   # the edit went through: from here on it is undone with backup(action='undo'), not here
     check = p.validate(fetch_schemas=False)
     out = {"ok": check["ok"], "backup": backup_id, **fields}
     if not check["ok"]:
@@ -416,6 +462,13 @@ def describe_model(table: Optional[str] = None, include_expressions: bool = True
 @mcp.tool()
 def run_dax_query(query: str, max_rows: int = 200) -> dict:
     """Run a DAX query (EVALUATE ...) or DMV query against the live model and return the rows."""
+    import re as _re
+    body = _re.sub(r"/\*.*?\*/|(?://|--)[^\n]*", "", query, flags=_re.S).strip()
+    if (_re.match(r"(?i)select\b", body) and not _re.search(r"(?i)\$system\.|\bfrom\s*\[", body)) \
+            or _re.match(r"(?i)(with|insert|update|delete)\b", body):
+        raise RuntimeError("BAD_QUERY: this looks like SQL. The model answers DAX: e.g. EVALUATE 'Sales', "
+                           "EVALUATE SUMMARIZECOLUMNS('Date'[Year], \"Total\", [Total Sales]), or "
+                           "EVALUATE TOPN(10, 'Sales'). (SELECT works only for DMVs: SELECT * FROM $SYSTEM.TMSCHEMA_TABLES.)")
     return _conn().query(query, max_rows=max_rows)
 
 
@@ -496,12 +549,54 @@ def profile_table(table: str, sample_rows: int = 5) -> dict:
 @mcp.tool()
 def create_measure(table: str, name: str, expression: str, format_string: Optional[str] = None,
                    display_folder: Optional[str] = None, description: Optional[str] = None,
-                   hidden: Optional[bool] = None) -> dict:
-    """Create or update a measure (live). format_string e.g. '#,0', '0.0%', '\\$#,0.00'."""
+                   hidden: Optional[bool] = None, allow_errors: bool = False) -> dict:
+    """Create or update a measure (live). format_string e.g. '#,0', '0.0%', '\\$#,0.00'.
+    The DAX is checked first: a syntax error or a name that doesn't exist is refused and nothing is saved
+    (allow_errors=True saves it anyway, e.g. while the measure it uses is still to be made). An expression that only
+    fails at the grand total (e.g. VALUES of a column) is saved, with the message in check."""
+    pre = _measure_precheck(table, name, expression)
+    if pre and not allow_errors:
+        raise tom.ModelError(f"DAX_ERROR: {table}[{name}] was not saved: {pre}")
     snap = _snapshot(f"measure-{name}")
     action = tom.upsert_measure(_conn(), table, name, expression, format_string, display_folder, description, hidden)
     check = validate_dax(f"[{name}]")
-    return {"measure": f"{table}[{name}]", "action": action, "check": check, "snapshot": snap}
+    out = {"measure": f"{table}[{name}]", "action": action, "check": check, "snapshot": snap}
+    if pre:
+        out["warning"] = f"Saved with an error (allow_errors=True): {pre}"
+    elif not check.get("valid"):
+        out["note"] = ("The DAX is valid, but at the grand total it returns an error (see check). That is normal for "
+                       "a measure meant only for rows of a visual; otherwise fix it.")
+    return out
+
+
+# Engine messages that mean the DAX itself is wrong (not that it fails in one filter context)
+_DAX_DEFINITION_ERRORS = (r"syntax|cannot be found|Failed to resolve|cannot be determined|only accepts|was not found|"
+                          r"is not valid|doesn't exist|does not exist|too (?:many|few) arguments|wrong number of "
+                          r"arguments|circular dependency|unexpected|expects|not a valid|could not be resolved")
+
+
+def _measure_precheck(table: str, name: str, expression: str) -> Optional[str]:
+    """None if the measure's DAX is sound, else the engine's message (the part that says what is wrong).
+    Checked in a query (DEFINE MEASURE), so nothing in the model changes."""
+    import re as _re
+    col = f"{tom.q(table)}[{name.replace(']', ']]')}]"
+    dax = f"DEFINE MEASURE {col} = \n{expression}\n\nEVALUATE ROW(\"r\", {col})"
+    try:
+        _conn().query(dax, max_rows=1)
+        return None
+    except tom.NotConnected:
+        raise
+    except Exception as e:   # noqa: BLE001
+        msg = str(e).strip()
+        if not _re.search(_DAX_DEFINITION_ERRORS, msg, _re.I):
+            return None
+        # say it in terms of the expression, not of the check query around it
+        msg = _re.sub(r"\s*\(DEFINE MEASURE.*$", "", msg, flags=_re.S)
+        if _re.search(r"syntax for 'EVALUATE'|syntax for '\)'", msg):
+            msg = "the brackets, parentheses or quotes don't match: one is missing or extra."
+        msg = _re.sub(r"Query \((\d+), (\d+)\)",
+                      lambda m: f"(line {max(1, int(m.group(1)) - 1)}, column {m.group(2)})", msg)
+        return _re.sub(r"\s+", " ", msg)[:400]
 
 
 @mcp.tool()
@@ -515,9 +610,16 @@ def create_calculated_column(table: str, name: str, expression: str, format_stri
 
 @mcp.tool()
 def create_calculated_table(name: str, expression: str) -> dict:
-    """Create or update a DAX calculated table, e.g. a date table with CALENDAR(...). May need refresh_data() to fill."""
+    """Create or update a DAX calculated table, e.g. a date table with CALENDAR(...). It is calculated at once."""
     snap = _snapshot(f"calctable-{name}")
-    return {"table": name, "action": tom.create_calculated_table(_conn(), name, expression), "snapshot": snap}
+    out = {"table": name, "action": tom.create_calculated_table(_conn(), name, expression), "snapshot": snap}
+    err = tom.calculate_table(_conn(), name)
+    if err:
+        out["warning"] = (f"Saved, but calculating it failed: {err}. Fix the expression, or run "
+                          "desktop(action='refresh') once the tables it uses are loaded.")
+    else:
+        out["calculated"] = True
+    return out
 
 
 @mcp.tool()
@@ -613,9 +715,34 @@ def set_property(kind: str, name: str, property: str, value: Any, table: Optiona
     """Set any property. kind: table | column | measure | hierarchy | role | expression | model.
     Common properties: Name (rename), Description, FormatString, DisplayFolder, IsHidden, DataType,
     SummarizeBy (None/Sum/Count/...), SortByColumn (column name), DataCategory (e.g. City, Country, ImageUrl), Expression.
-    Renaming fields used in visuals breaks those visuals unless they are rebound."""
+    Renaming a table, column or measure also renames it in the DAX that uses it and, when the current project is
+    this report, in its visuals, filters and bookmarks."""
     _snapshot(f"prop-{name}-{property}")
-    return tom.set_property(_conn(), kind, name, property, value, table)
+    r = tom.set_property(_conn(), kind, name, property, value, table)
+    if property.lower() == "name" and kind in ("measure", "column", "table") and r.get("old") != r.get("new"):
+        old_table = r["old"] if kind == "table" else r["table"]
+        p = S.project
+        if p is not None and _conn_is(p):
+            uses = p.rename_references(kind, old_table, r["old"], r["new"], write=False)
+            if uses:
+                try:
+                    pe = _editable()
+                    b = pe.backup(f"rename-{r['old']}")
+                    pe.rename_references(kind, old_table, r["old"], r["new"])
+                    r["report"] = _after_edit(pe, b, {"filesUpdated": uses})
+                except Exception as e:
+                    raise RuntimeError(
+                        f"The {kind} IS renamed in the model ({r['old']!r} -> {r['new']!r}), but updating the report "
+                        f"files that use it failed: {str(e)[:300]}. Retry by renaming it back and again, or undo the "
+                        "rename with backup(action='undo').") from e
+            else:
+                r["report"] = "no visual, filter or bookmark uses it"
+        else:
+            r["warning"] = ("The report files were not updated (no project set for this report): visuals that use "
+                            f"the old name {r['old']!r} show an error until rebound: rebind them with visual(action='set_fields'), or "
+                            "undo the rename (backup(action='undo')), set the project (project(action='set')) and "
+                            "rename again so the report files are updated too.")
+    return r
 
 
 @mcp.tool()
@@ -766,7 +893,10 @@ def visual_types() -> dict:
 
 @mcp.tool()
 def add_page(display_name: str, width: int = 1280, height: int = 720, position: Optional[int] = None) -> dict:
-    """Add a report page (closed report only)."""
+    """Add a report page."""
+    _project().check_page_name(display_name)   # checks run before Desktop is touched: a mistake changes nothing
+    if not str(display_name or "").strip():
+        raise rpt.ReportError("INVALID_ARGUMENT: display_name must not be empty.")
     p = _editable()
     b = p.backup(f"add-page-{display_name}")
     pid = p.add_page(display_name, width, height, position)
@@ -776,7 +906,14 @@ def add_page(display_name: str, width: int = 1280, height: int = 720, position: 
 @mcp.tool()
 def update_page(page: str, display_name: Optional[str] = None, width: Optional[int] = None, height: Optional[int] = None,
                 hidden: Optional[bool] = None, background_color: Optional[str] = None) -> dict:
-    """Rename, resize, hide/show a page or set its background colour (hex like '#F5F5F5')."""
+    """Rename, resize, hide/show a page or set its background colour (hex like '#F5F5F5'). A background image the
+    page has stays."""
+    pp = _project()
+    pid = pp.resolve_page(page)
+    if background_color:
+        rpt.hex_color(background_color, "background_color")
+    if display_name:
+        pp.check_page_name(display_name, except_page=pid)
     p = _editable()
     b = p.backup("update-page")
     p.update_page(page, display_name, width, height, hidden, background_color)
@@ -786,6 +923,7 @@ def update_page(page: str, display_name: Optional[str] = None, width: Optional[i
 @mcp.tool()
 def delete_page(page: str) -> dict:
     """Delete a page and all its visuals."""
+    _project().resolve_page(page)
     p = _editable()
     b = p.backup(f"delete-page-{page}")
     p.delete_page(page)
@@ -795,6 +933,8 @@ def delete_page(page: str) -> dict:
 @mcp.tool()
 def duplicate_page(page: str, new_display_name: str) -> dict:
     """Copy a page with all its visuals."""
+    _project().resolve_page(page)
+    _project().check_page_name(new_display_name)
     p = _editable()
     b = p.backup("duplicate-page")
     return _after_edit(p, b, {"page": p.duplicate_page(page, new_display_name)})
@@ -823,7 +963,13 @@ def add_visual(page: str, visual_type: str, fields: dict[str, Any], title: Optio
     card: {"Values": ["Sales[Total Sales]"]}  tableEx: {"Values": [...]}  pivotTable (matrix): {"Rows": [...], "Columns": [...], "Values": [...]}
     slicer: {"Values": ["Date[Year]"]} with slicer_mode 'Dropdown' | 'Basic' | 'Between'
     Numeric columns in value wells are summed automatically; write 'Avg(Table[Col])' etc. for another aggregation.
-    Leave x/y empty to place it in free space; page is 1280x720 by default. See visual_types() for all types."""
+    Leave x/y empty to place it in free space; page is 1280x720 by default. See visual_types() for all types.
+    An unknown visual type or field is refused before anything changes."""
+    pp = _project()
+    pp.resolve_page(page)
+    pp.build_query_state(pp.check_visual_type(visual_type), fields or {}, _resolver(pp))
+    if sort_by:
+        pp.field_expr(sort_by, _resolver(pp))
     p = _editable()
     b = p.backup(f"add-{visual_type}")
     vid, warnings = p.add_visual(page, visual_type, fields, _resolver(p), x, y, width, height, title, sort_by,
@@ -834,15 +980,23 @@ def add_visual(page: str, visual_type: str, fields: dict[str, Any], title: Optio
 @mcp.tool()
 def add_textbox(page: str, text: str, x: float = 20, y: float = 10, width: float = 600, height: float = 50,
                 font_size: int = 20, bold: bool = True) -> dict:
-    """Add a text box (e.g. a page heading)."""
+    """Add a text box (e.g. a page heading). Warns when the text won't fit the box at this font size."""
     p = _editable()
     b = p.backup("add-textbox")
-    return _after_edit(p, b, {"visual": p.add_textbox(page, text, x, y, width, height, font_size, bold)})
+    out = {"visual": p.add_textbox(page, text, x, y, width, height, font_size, bold)}
+    warn = p.textbox_fit_warning([{"textRuns": [{"value": text, "textStyle": {
+        "fontSize": f"{font_size}pt", **({"fontWeight": "bold"} if bold else {})}}]}], width, height)
+    if warn:
+        out["warnings"] = [warn]
+    return _after_edit(p, b, out)
 
 
 @mcp.tool()
 def set_visual_fields(page: str, visual: str, fields: dict[str, Any], replace: bool = True) -> dict:
     """Change the fields of a visual. replace=False appends to the wells instead of replacing them."""
+    pp = _project()
+    vt = rpt.read_json(pp._visual_path(pp.resolve_page(page), visual)).get("visual", {}).get("visualType", "")
+    pp.build_query_state(vt, fields, _resolver(pp))
     p = _editable()
     b = p.backup("set-fields")
     return _after_edit(p, b, {"warnings": p.set_visual_fields(page, visual, fields, _resolver(p), replace)})
@@ -851,6 +1005,7 @@ def set_visual_fields(page: str, visual: str, fields: dict[str, Any], replace: b
 @mcp.tool()
 def remove_visual_field(page: str, visual: str, field: str) -> dict:
     """Remove a field from a visual. field = its queryRef as shown by list_visuals (e.g. 'Sales.Total Sales')."""
+    _project()._visual_path(_project().resolve_page(page), visual)
     p = _editable()
     b = p.backup("remove-field")
     return _after_edit(p, b, {"removed": p.remove_visual_field(page, visual, field)})
@@ -859,6 +1014,8 @@ def remove_visual_field(page: str, visual: str, field: str) -> dict:
 @mcp.tool()
 def change_visual_type(page: str, visual: str, visual_type: str) -> dict:
     """Switch a visual to another type (e.g. clusteredBarChart -> lineChart). Clears type-specific formatting."""
+    _project().check_visual_type(visual_type)
+    _project()._visual_path(_project().resolve_page(page), visual)
     p = _editable()
     b = p.backup("change-type")
     return _after_edit(p, b, {"warnings": p.change_visual_type(page, visual, visual_type)})
@@ -868,6 +1025,7 @@ def change_visual_type(page: str, visual: str, visual_type: str) -> dict:
 def move_visual(page: str, visual: str, x: Optional[float] = None, y: Optional[float] = None,
                 width: Optional[float] = None, height: Optional[float] = None, z: Optional[int] = None) -> dict:
     """Move or resize a visual (page units, default page 1280x720). z = stacking order."""
+    _project()._visual_path(_project().resolve_page(page), visual)
     p = _editable()
     b = p.backup("move-visual")
     return _after_edit(p, b, {"position": p.move_visual(page, visual, x, y, width, height, z)})
@@ -880,6 +1038,11 @@ def format_visual(page: str, visual: str, title: Optional[str] = None, show_titl
                   data_color: Optional[str] = None, data_labels: Optional[bool] = None,
                   legend: Optional[str] = None) -> dict:
     """Format a visual. Colours are hex ('#1F77B4'). legend: 'Top' | 'Bottom' | 'Left' | 'Right' | 'TopCenter' | 'off'."""
+    for what, c in (("title_color", title_color), ("background_color", background_color),
+                    ("border_color", border_color), ("data_color", data_color)):
+        if c:
+            rpt.hex_color(c, what)
+    _project()._visual_path(_project().resolve_page(page), visual)
     p = _editable()
     b = p.backup("format-visual")
     res = p.format_visual(page, visual, title, show_title, title_font_size, background_color, border_color,
@@ -891,6 +1054,7 @@ def format_visual(page: str, visual: str, title: Optional[str] = None, show_titl
 def set_visual_json(page: str, visual: str, visual_json: dict) -> dict:
     """Advanced: replace a visual's whole visual.json (read it with get_visual_json first). For formatting options the
     other tools don't cover (conditional formatting, axis settings, drill, etc.)."""
+    _project()._visual_path(_project().resolve_page(page), visual)
     p = _editable()
     b = p.backup("set-visual-json")
     p.set_visual_json(page, visual, visual_json)
@@ -900,6 +1064,7 @@ def set_visual_json(page: str, visual: str, visual_json: dict) -> dict:
 @mcp.tool()
 def delete_visual(page: str, visual: str) -> dict:
     """Delete a visual."""
+    _project()._visual_path(_project().resolve_page(page), visual)
     p = _editable()
     b = p.backup("delete-visual")
     p.delete_visual(page, visual)
@@ -911,11 +1076,15 @@ def auto_layout(page: str, columns: int = 2, header_height: int = 0, template: O
     """Tidy a page: headings on top, then a row of slicers, a row of cards/KPIs, then the other visuals in a grid.
     template on an 8 px grid: 'dashboard' (heading + slicers in one bar, KPI row, charts 2 per row, tables at the
     bottom) or 'focus' (KPIs/slicers in a left column, one large main chart, the rest beside it)."""
+    _project().resolve_page(page)
+    if template and template not in ("dashboard", "focus"):
+        raise rpt.ReportError("INVALID_ARGUMENT: template: dashboard | focus")
     p = _editable()
     b = p.backup("auto-layout")
     if template:
         from .design import layout_page
-        return _after_edit(p, b, {"layout": layout_page(p, page, template)})
+        lay = layout_page(p, page, template)
+        return _after_edit(p, b, {"layout": lay["placed"], **({"warnings": lay["warnings"]} if lay["warnings"] else {})})
     return _after_edit(p, b, {"layout": p.auto_layout(page, columns, header_height=header_height)})
 
 
@@ -927,10 +1096,48 @@ def add_filter(scope: str, field: str, values: Optional[list] = None, exclude: b
                visual: Optional[str] = None) -> dict:
     """Add a filter on a column. scope: report | page | visual (give page, and visual for visual scope).
     Basic: values=['West','East'] (exclude=True for NOT IN). Advanced: operator '>' '>=' '<' '<=' '=' with value."""
+    # checked first: a wrong field, scope or value changes nothing and doesn't touch Desktop
+    flt, target, info = _project().make_filter(scope, field, _resolver(_project()), values, exclude, operator,
+                                               value, page, visual)
+    warnings = _filter_value_warnings(info)
     p = _editable()
     b = p.backup("add-filter")
-    fid = p.add_filter(scope, field, _resolver(p), values, exclude, operator, value, page, visual)
-    return _after_edit(p, b, {"filter": fid})
+    fid = p.write_filter(flt, target)
+    return _after_edit(p, b, {"filter": fid, **({"warnings": warnings} if warnings else {})})
+
+
+def _dax_literal(v: Any) -> Optional[str]:
+    if isinstance(v, bool):
+        return "TRUE()" if v else "FALSE()"
+    if isinstance(v, (int, float)):
+        return repr(v)
+    if isinstance(v, str):
+        return '"' + v.replace('"', '""') + '"'
+    return None   # dates: not checked
+
+
+def _filter_value_warnings(info: dict) -> list[str]:
+    """Values of a basic filter that the column doesn't hold (a typo filters everything out). Checked only when
+    the connected report is this project; otherwise nothing is said."""
+    if not info.get("categorical") or S.conn is None:
+        return []
+    try:
+        if not _conn_is(_project()):
+            return []
+        lits = [_dax_literal(v) for v in info["values"]]
+        if any(x is None for x in lits):
+            return []
+        col = f"{tom.q(info['table'])}[{info['name'].replace(']', ']]')}]"
+        r = S.conn.query(f"EVALUATE FILTER(VALUES({col}), {col} IN {{{', '.join(lits)}}})", max_rows=len(lits) + 5)
+        found = {str(row[0]).lower() if isinstance(row[0], str) else row[0] for row in r["rows"]}
+        missing = [v for v in info["values"] if (v.lower() if isinstance(v, str) else v) not in found]
+        if missing:
+            return [f"{info['table']}[{info['name']}] has no {missing}: the filter keeps only the other values"
+                    + ("" if len(missing) < len(info["values"]) else " (none, so the visuals it filters show no data)")
+                    + ". Check the spelling: run_dax_query(\"EVALUATE VALUES(...)\") lists the values."]
+    except Exception:
+        return []
+    return []
 
 
 @mcp.tool()
@@ -976,6 +1183,7 @@ def rollback_report(backup_id: str) -> dict:
     """Restore the report files from a backup (the current state is backed up first)."""
     p = _editable()
     safety = p.rollback(backup_id)
+    S.edit = None
     out = {"restored": backup_id, "previousStateSavedAs": safety}
     if S.live and not S.batch:
         live, S.live = S.live, None
@@ -1014,18 +1222,38 @@ def undo_to(point: str) -> dict:
     _take_lock(p)
     inst = _open_instance(p)
     live = None
+    safety = None
     if inst and not mod:
         live = _live_prepare(p, inst)   # report only: saved first, then reloaded (or reopened) after
     elif inst:
         desktop.save(_ref(inst), project_dir=str(p.pbip.parent))   # confirmed: Desktop's work is in the files
+        if mod["kind"] == "model":
+            # the usual model undo (measures added/changed/deleted) is applied in the open Desktop: no reopen
+            safety = p.backup("before-undo", model=True)
+            try:
+                done = tom.restore_measures_live(_conn_for(inst), Path(mod["id"]))
+            except Exception as e:   # noqa: BLE001
+                log.warning("live measure undo not possible: %s", e)
+                done = None
+            if done is not None:
+                S.model_edited[inst["pid"]] = True
+                S.unsaved_model[inst["pid"]] = True
+                out: dict = {"undone_to": point, "currentStateSavedAs": safety,
+                             "model": "restored in the open Desktop (only measures differed, no reopen)", **done}
+                if rep:
+                    lv = _live_prepare(p, inst)
+                    p.restore_report_definition(rep["id"])
+                    out["report"] = "restored"
+                    out.update(_live_finish(p, lv, p.validate(fetch_schemas=False)["ok"]))
+                return out
     pre = None
     if inst and mod:
         try:
             pre = tom.structure(_conn_for(inst))
         except Exception:
             pre = None
-    safety = p.backup("before-undo", model=True)
-    out: dict = {"undone_to": point, "currentStateSavedAs": safety}
+    safety = safety or p.backup("before-undo", model=True)
+    out = {"undone_to": point, "currentStateSavedAs": safety}
     expected = None
     if mod:
         import tempfile
@@ -1084,14 +1312,52 @@ from . import design  # noqa: E402,F401
 from . import datacheck  # noqa: E402,F401
 
 
-def _on_error(e: BaseException) -> None:
+def _on_start() -> None:
+    """Every tool call starts clean: nothing left over from a call that ended early."""
+    if not S.batch:
+        S.edit = None
+        S.live = None
+
+
+def _on_end() -> None:
+    """Every tool call ends by giving the project lock back, so no lock file stays in the project."""
+    if not S.batch:
+        _release_lock()
+
+
+def undo_failed_edit() -> Optional[str]:
+    """A report edit failed part-way: put the files back as they were just before it, forget its undo point
+    (nothing was changed, so there is nothing to undo) and, if Desktop was closed for the edit, open it again.
+    Returns a sentence for the error message, or None if no edit was in progress."""
+    p, S.edit = S.edit, None
+    live, S.live = S.live, None
+    if p is None:
+        return None
+    said = []
+    bid = getattr(p, "last_backup", None)
+    if bid:
+        if p.differs_from_backup(bid):   # only touch the files when the failed edit had changed them
+            p.restore_report_definition(bid)
+        p.drop_backup(bid)
+        said.append("The report files are as they were before this call")
+    if live and live.get("mode") == "reopen":
+        r = _live_finish(p, live, True)
+        said.append("Desktop was closed for the edit and has been opened again" if r.get("reopened")
+                    else "Desktop was closed for the edit: open it with desktop(action='open')")
+    return (". ".join(said) + ".") if said else None
+
+
+def _on_error(e: BaseException) -> Optional[str]:
     if isinstance(e, tom.NotConnected):
         S.conn = None
+    if S.batch:
+        return None   # edit_report undoes its own failed step
+    return undo_failed_edit()
 
 
 # the AI apps see a few broad tools with an `action` (pbi_bridge/tools.py); the functions above stay as they are
 from . import tools as _tools  # noqa: E402
-_tools.build(mcp, _on_error)
+_tools.build(mcp, _on_error, _on_start, _on_end)
 HIDDEN_TOOLS = _tools.ORIGINALS   # older name, kept for callers
 
 

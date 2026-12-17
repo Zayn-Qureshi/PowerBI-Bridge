@@ -115,7 +115,7 @@ def _reload_support(live: list[dict]) -> dict:
     from . import desktop
     ok = [i["report"] for i in live if desktop.bridge_available(i["pid"])]
     if len(ok) == len(live):
-        return _check("Reload without reopening", OK, "available: report edits appear in the open Desktop in about a second")
+        return _check("Reload without reopening", OK, "available: report edits appear in the open Desktop in a few seconds, without reopening")
     return _check("Reload without reopening", WARN,
                   f"not available for {[i['report'] for i in live if i['report'] not in ok]}",
                   "Report edits still work, but Desktop is closed and reopened for them. Update Power BI Desktop "
@@ -220,15 +220,25 @@ def run(project=None, instances: Optional[list[dict]] = None, quick: bool = Fals
     checks.append(_display())
     checks.append(_project_check(project))
     try:
-        from .register import registered
-        apps = registered()
+        from .register import apps_status, claude_desktop_config_has, claude_extension_installed, registered
+        if quick:   # config files only (the Claude Code check runs its CLI, which takes a few seconds)
+            apps = {a: ok for a, ok in registered().items()}
+        else:
+            ext = claude_extension_installed()
+            apps = {}
+            for a in apps_status():
+                if not a["found"]:
+                    continue
+                if a["key"] == "claude-code" and not a["added"] and ext:
+                    apps[f"{a['label']} (gets it through Claude Desktop)"] = True
+                else:
+                    apps[a["label"] + (f" ({a['via']})" if a.get("via") else "")] = bool(a["added"])
         if apps:
             missing = [a for a, ok in apps.items() if not ok]
             checks.append(_check("Other AI apps", OK if not missing else WARN,
                                  ", ".join(f"{a}: {'added' if ok else 'not added'}" for a, ok in apps.items()),
                                  "Open PowerBI-Bridge (Start menu) > AI apps, or run PowerBI-Bridge.exe --install, "
                                  "to add it to " + ", ".join(missing)))
-        from .register import claude_desktop_config_has, claude_extension_installed
         if claude_extension_installed() and claude_desktop_config_has():
             checks.append(_check("Claude Desktop", WARN, "PowerBI-Bridge is added twice (extension and config file)",
                                  "Run PowerBI-Bridge.exe --install claude-desktop (removes the config entry), then "

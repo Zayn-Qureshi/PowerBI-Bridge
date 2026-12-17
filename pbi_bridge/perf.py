@@ -168,8 +168,12 @@ def _model_findings(p: Optional[rpt.ReportProject]) -> list[dict]:
                 continue
             unused.append({"column": f"{t['name']}[{col['name']}]", "bytes": size_of.get(key, 0)})
         for col in t.get("columns", []):
+            key = (t["name"].lower(), col["name"].lower())
+            # a column that sorts another, joins tables or is used in DAX row by row must stay a column
+            if col["name"].lower() in sort_targets or key in rel_cols:
+                continue
             if col.get("type") == "Calculated" and str(col.get("dataType", "")).lower() in ("double", "decimal", "int64") \
-                    and (t["name"].lower(), col["name"].lower()) not in used:
+                    and key not in used and f"[{col['name']}]".lower() not in dax_text.lower():
                 f.append({"area": "model", "severity": "info", "issue": f"calculated column {t['name']}[{col['name']}] is numeric "
                           "and not on any visual axis", "fix": "If it is only summed in visuals, a measure is lighter (no storage)."})
     if p and unused:
@@ -521,8 +525,10 @@ def _slicer_test(p, pid, inst, visual, seconds, verdict, entrance: bool = True) 
     rect, _h = _visual_rect(p, pid, cv, visual)
     before = desktop._grab(rect, inst["hwnd"]).convert("L").resize((160, 90))
     res: dict[str, Any] = {"slicer": title, "clicked": name}
+    was = desktop.cursor_pos()
     try:
         desktop.click_text_in(hit["element"], name)
+        desktop.park_cursor(inst["hwnd"])
         w = _watch(rect, inst["hwnd"], seconds, quiet=2.5)
         m = _motion(w, seconds)
         if m["flickers"]:
@@ -553,6 +559,7 @@ def _slicer_test(p, pid, inst, visual, seconds, verdict, entrance: bool = True) 
         if not res["restored"]:
             verdict.append(f"slicer '{title}' could NOT be restored: Desktop still shows {name!r} selected. "
                            "Clear it in Desktop before saving.")
+        desktop.put_cursor(was)
     return res
 
 

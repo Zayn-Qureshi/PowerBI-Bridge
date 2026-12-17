@@ -123,7 +123,7 @@ def modernize(text: str) -> str:
     return _OLD_RE.sub(sub, text)
 
 
-HINT_KEYS = {"next", "fix", "undo", "note", "hint", "warnings", "problems"}
+HINT_KEYS = {"next", "fix", "undo", "note", "hint", "warnings", "problems", "error"}
 
 
 def _modernize_hints(obj: Any) -> Any:
@@ -236,7 +236,7 @@ def _json_hints(s: str) -> str:
         return s
 
 
-def build(mcp, on_error=None) -> int:
+def build(mcp, on_error=None, on_start=None, on_end=None) -> int:
     """Replace the single-purpose tools with the combined ones. Returns the number of tools shown."""
     from . import errors
     tm = mcp._tool_manager
@@ -259,7 +259,7 @@ def build(mcp, on_error=None) -> int:
         mcp.add_tool(COMBINED[tool], name=tool, description=COMBINED[tool].__doc__)
     for t in tm._tools.values():
         t.parameters = _slim(t.parameters)
-    errors.wrap_tools(mcp, on_error)
+    errors.wrap_tools(mcp, on_error, on_start, on_end)
     for t in tm._tools.values():
         t.fn = _with_hints(t.fn)
     return len(tm._tools)

@@ -56,10 +56,7 @@ def _prop(container: dict, key: str, selector: Optional[dict] = None) -> dict:
 
 
 def _hex(c: str) -> str:
-    c = c.strip()
-    if not re.fullmatch(r"#?[0-9A-Fa-f]{6}", c):
-        raise ValueError(f"Colour must be #RRGGBB, got {c!r}")
-    return "#" + c.lstrip("#").upper()
+    return rpt.hex_color(c)
 
 
 def _visual_screen_rect(p: rpt.ReportProject, page: str, visual: str, cv: dict) -> tuple[tuple[int, int, int, int], Optional[dict]]:
@@ -72,13 +69,15 @@ def _visual_screen_rect(p: rpt.ReportProject, page: str, visual: str, cv: dict) 
     return (hit["rect"] if hit else rect), hit
 
 
-def _canvas_for(page: Optional[str], focus: bool = False) -> tuple[rpt.ReportProject, dict]:
-    """focus=True only for real mouse clicks/hovers: everything else works with Desktop behind other windows."""
+def _canvas_for(page: Optional[str], focus: bool = False, rect_only: bool = False) -> tuple[rpt.ReportProject, dict]:
+    """focus=True only for real mouse clicks/hovers: everything else works with Desktop behind other windows.
+    rect_only: only the canvas rectangle is needed (visual boxes then come from the page layout)."""
     p = _project()
     inst = _open_inst(p)
+    pid = p.resolve_page(page) if page else None
     if page:
-        desktop.goto_page(inst["report"], p._page_display(p.resolve_page(page)))
-    return p, desktop.canvas(inst["report"], focus=focus)
+        desktop.goto_page(inst["report"], p._page_display(pid), unfocus=focus)
+    return p, desktop.canvas(inst["report"], focus=focus, rect_only_key=pid if (rect_only and pid) else None)
 
 
 def _run(cmd: list[str], cwd: Path, timeout: int = 600) -> subprocess.CompletedProcess:
@@ -500,23 +499,61 @@ def click_slicer(page: str, visual: str, item: str, multi_select: bool = False):
     rect, hit = _visual_screen_rect(p, page, visual, cv)
     if not hit:
         raise RuntimeError("Could not find that slicer on screen.")
-    if not desktop.click_text_in(hit["element"], item, ctrl=multi_select):
-        names = sorted({(e.element_info.name or "").strip() for e in hit["element"].descendants() if (e.element_info.name or "").strip()})
-        raise RuntimeError(f"No item {item!r} in that slicer. Seen: {names[:40]}")
-    png, _ = desktop.screenshot_canvas(cv, 1600, timeout=10)
+    header = _slicer_header_names(p, page, visual) | {hit.get("label") or ""}
+    was = desktop.cursor_pos()
+    try:
+        if not desktop.click_text_in(hit["element"], item, ctrl=multi_select, exclude=header):
+            low = {h.strip().lower() for h in header}
+            names = sorted({n for e in hit["element"].descendants()
+                            for n in [(e.element_info.name or "").strip()] if n and n.lower() not in low
+                            and " . " not in n})
+            raise RuntimeError(f"No item {item!r} in that slicer. Items seen: {names[:40]}")
+        desktop.park_cursor(cv["inst"]["hwnd"])
+        png, _ = desktop.screenshot_canvas(cv, 1600, timeout=10)
+    finally:
+        desktop.put_cursor(was)
     return [f"clicked {item!r}", Image(data=png, format="png")]
+
+
+def _slicer_header_names(p: rpt.ReportProject, page: str, visual: str) -> set[str]:
+    """The slicer's own title and field names (shown in its header): not items to click."""
+    d = read_json(p._visual_path(p.resolve_page(page), visual))
+    out = {rpt._visual_title(d) or ""}
+    for st in d.get("visual", {}).get("query", {}).get("queryState", {}).values():
+        for pr in st.get("projections", []):
+            out.add(str(pr.get("nativeQueryRef") or ""))
+            out.add(str(pr.get("displayName") or ""))
+            out.add(str(pr.get("queryRef", "")).split(".")[-1])
+    return {x for x in out if x}
 
 
 @mcp.tool()
 def hover_visual(page: str, visual: str, x: float = 0.5, y: float = 0.5) -> Image:
     """Hover over a point of a visual (x, y = 0..1 within the visual) and screenshot the visual with its tooltip."""
-    p, cv = _canvas_for(page, focus=True)
+    p, cv = _canvas_for(page, focus=True, rect_only=True)
     rect, _ = _visual_screen_rect(p, page, visual, cv)
     l, t, r, b = rect
-    desktop.hover_at(int(l + (r - l) * x), int(t + (b - t) * y))
-    pad = 220
-    png, _ = desktop.screenshot_region((max(cv["host"][0], l - pad), max(cv["host"][1], t - pad),
-                                        min(cv["host"][2], r + pad), min(cv["host"][3], b + pad)), cv["inst"]["hwnd"], 1200, stable=False)
+    host, hwnd = cv["host"], cv["inst"]["hwnd"]
+    was = desktop.cursor_pos()
+    try:
+        # the picture is the visual plus its tooltip: what appeared on the page after the hover, leaving out
+        # what moves on its own (animated visuals)
+        desktop.park_cursor(hwnd)
+        b1 = desktop._grab(host, hwnd)
+        time.sleep(0.35)
+        b2 = desktop._grab(host, hwnd)
+        desktop.hover_at(int(l + (r - l) * x), int(t + (b - t) * y))
+        box = [l, t, r, b]
+        for c in desktop.changed_boxes(host, (b1, b2), desktop._grab(host, hwnd)):
+            # the tooltip is drawn at the pointer, so it touches the visual; changes elsewhere are other visuals
+            if c[0] <= r + 8 and c[2] >= l - 8 and c[1] <= b + 8 and c[3] >= t - 8:
+                box = [min(box[0], c[0]), min(box[1], c[1]), max(box[2], c[2]), max(box[3], c[3])]
+        m = 16
+        png, _ = desktop.screenshot_region((max(host[0], box[0] - m), max(host[1], box[1] - m),
+                                            min(host[2], box[2] + m), min(host[3], box[3] + m)), hwnd, 1200,
+                                           stable=False)
+    finally:
+        desktop.put_cursor(was)
     return Image(data=png, format="png")
 
 
@@ -524,11 +561,18 @@ def hover_visual(page: str, visual: str, x: float = 0.5, y: float = 0.5) -> Imag
 def click_visual(page: str, visual: str, x: float = 0.5, y: float = 0.5, button: str = "left"):
     """Click a point of a visual (x, y = 0..1 within it), e.g. to cross-filter, then screenshot the page.
     button: left | right | double."""
-    p, cv = _canvas_for(page, focus=True)
+    p, cv = _canvas_for(page, focus=True, rect_only=True)
     rect, _ = _visual_screen_rect(p, page, visual, cv)
     l, t, r, b = rect
-    desktop.click_at(int(l + (r - l) * x), int(t + (b - t) * y), double=button == "double", right=button == "right")
-    png, _ = desktop.screenshot_canvas(cv, 1600, timeout=10)
+    was = desktop.cursor_pos()
+    try:
+        desktop.click_at(int(l + (r - l) * x), int(t + (b - t) * y), double=button == "double",
+                         right=button == "right")
+        if button != "right":   # a right-click menu closes when the pointer leaves: keep it to show the menu
+            desktop.park_cursor(cv["inst"]["hwnd"])
+        png, _ = desktop.screenshot_canvas(cv, 1600, timeout=10)
+    finally:
+        desktop.put_cursor(was)
     return Image(data=png, format="png")
 
 
@@ -595,7 +639,8 @@ def color_by_measure(page: str, visual: str, measure: str, target: str = "dataPo
     pid = p.resolve_page(page)
     vp = p._visual_path(pid, visual)
     d = read_json(vp)
-    expr, _, _ = p.field_expr(measure, p.make_resolver(None))
+    from .server import _resolver
+    expr, _, _ = p.field_expr(measure, _resolver(p))
     if "Measure" not in expr:
         expr = {"Measure": expr.get("Column", expr)}
     color = {"solid": {"color": {"expr": expr}}}
@@ -712,7 +757,8 @@ THEME_PRESETS = {
 def _theme_doc(name: str, spec: dict) -> dict:
     doc = {"name": name, "dataColors": spec["dataColors"], "background": spec["background"],
            "foreground": spec["foreground"], "tableAccent": spec["tableAccent"],
-           "textClasses": {"title": {"color": spec["foreground"]}, "label": {"color": spec["foreground"]}}}
+           # every text class, so card and KPI values (callout) and table headers follow the theme too
+           "textClasses": {k: {"color": spec["foreground"]} for k in ("title", "label", "callout", "header")}}
     doc["visualStyles"] = {
         "*": {"*": {"background": [{"show": True, "color": {"solid": {"color": spec["background"]}}, "transparency": 0}],
                     "title": [{"fontColor": {"solid": {"color": spec["foreground"]}}}]}},
@@ -735,21 +781,79 @@ def _apply_theme_doc(p: rpt.ReportProject, doc: dict) -> str:
 
 
 @mcp.tool()
-def apply_theme(preset: Optional[str] = None, theme: Optional[dict] = None, name: Optional[str] = None) -> dict:
-    """Apply a report theme (closed report only). preset: linkedin | navy | dark | earth; or theme = a full
-    Power BI theme JSON object. Visuals with their own explicit colours keep them."""
-    p = _editable()
-    b = p.backup("apply-theme")
+def apply_theme(preset: Optional[str] = None, theme: Optional[dict] = None, name: Optional[str] = None,
+                reset_overrides: bool = False) -> dict:
+    """Apply a report theme. preset: linkedin | navy | dark | earth; or theme = a full Power BI theme JSON object.
+    Page and visual colours set explicitly (page background colour, visual background, title colour) win over any
+    theme: they are listed in overrides. reset_overrides=True removes them so the theme shows everywhere
+    (background images stay). Custom visuals may draw their own colours: check them with a screenshot."""
     if theme:
         doc = dict(theme)
         doc.setdefault("name", name or "CustomTheme")
     elif preset:
         if preset.lower() not in THEME_PRESETS:
-            raise ValueError(f"preset must be one of {list(THEME_PRESETS)}")
+            raise ValueError(f"INVALID_ARGUMENT: preset must be one of {list(THEME_PRESETS)}")
         doc = _theme_doc(name or f"Bridge{preset.title()}", THEME_PRESETS[preset.lower()])
     else:
-        raise ValueError("Give preset or theme.")
-    return _after_edit(p, b, {"theme": _apply_theme_doc(p, doc), "dataColors": doc.get("dataColors")})
+        raise ValueError("INVALID_ARGUMENT: Give preset or theme.")
+    p = _editable()
+    b = p.backup("apply-theme")
+    applied = _apply_theme_doc(p, doc)
+    over = _colour_overrides(p, remove=reset_overrides)
+    out = {"theme": applied, "dataColors": doc.get("dataColors")}
+    if over:
+        out["overridesRemoved" if reset_overrides else "overrides"] = over[:40]
+        if not reset_overrides:
+            out["note"] = ("These explicit colours win over the theme (they can make text unreadable on the new "
+                           "background). Run apply_theme again with reset_overrides=True to remove them.")
+    custom = sorted({t for t in _visual_types(p) if t not in rpt.BUILTIN_TYPES})
+    if custom:
+        out["customVisuals"] = (f"{custom}: custom visuals may use their own colours; check them with a screenshot "
+                                "after the theme change.")
+    return _after_edit(p, b, out)
+
+
+def _visual_types(p: rpt.ReportProject) -> set[str]:
+    out = set()
+    for vf in p.pages_dir.glob("*/visuals/*/visual.json"):
+        t = read_json(vf).get("visual", {}).get("visualType")
+        if t:
+            out.add(t)
+    return out
+
+
+def _colour_overrides(p: rpt.ReportProject, remove: bool = False) -> list[str]:
+    """Explicit colours on pages and visuals that hide the theme's. With remove=True they are taken out
+    (background images and everything else stay)."""
+    found = []
+    for pid in p._pages_meta().get("pageOrder", []):
+        pf = p.pages_dir / pid / "page.json"
+        pj = read_json(pf)
+        changed = False
+        for key in ("background", "outspace"):
+            for e in pj.get("objects", {}).get(key, []):
+                if "color" in e.get("properties", {}):
+                    found.append(f"page {p._page_display(pid)!r}: {key} colour")
+                    if remove:
+                        e["properties"].pop("color")
+                        changed = True
+        if changed:
+            write_json(pf, pj)
+        for vf in sorted((p.pages_dir / pid / "visuals").glob("*/visual.json")):
+            d = read_json(vf)
+            vco = d.get("visual", {}).get("visualContainerObjects", {})
+            title = rpt._visual_title(d) or d.get("name")
+            changed = False
+            for key, prop in (("background", "color"), ("title", "fontColor")):
+                for e in vco.get(key, []):
+                    if prop in e.get("properties", {}):
+                        found.append(f"visual {title!r} on {p._page_display(pid)!r}: {key} {prop}")
+                        if remove:
+                            e["properties"].pop(prop)
+                            changed = True
+            if changed:
+                write_json(vf, d)
+    return found
 
 
 @mcp.tool()
@@ -867,12 +971,42 @@ def _scalar(c: tom.Connection, dax: str) -> Any:
 
 @mcp.tool()
 def suggest_relationships(min_overlap: float = 0.8) -> list[dict]:
-    """Propose missing relationships: columns with the same (or id-like) name in two tables where one side is unique
-    and most values of the other side exist in it. Nothing is created; use create_relationship."""
+    """Propose missing relationships: key columns (numbers, dates, or text named like an id/key/code) with the same
+    name in two tables where one side is unique and most values of the other side exist in it. Descriptive text
+    columns (City, Name, ...) are not proposed. A pair of tables already joined through other tables is marked:
+    a second active path would be ambiguous, so it can only be added inactive. Nothing is created; use
+    create_relationship."""
     c = _conn()
     info = tom.describe(c, include_expressions=False)
-    existing = {(r.get("fromTable"), r.get("fromColumn"), r.get("toTable"), r.get("toColumn")) for r in info.get("relationships", [])}
+    rels = info.get("relationships", [])
+    existing = {(r.get("fromTable"), r.get("fromColumn"), r.get("toTable"), r.get("toColumn")) for r in rels}
     existing |= {(a, bb, cc, dd) for (cc, dd, a, bb) in existing}
+    links: dict[str, set] = {}
+    for r in rels:
+        if r.get("active"):
+            links.setdefault(r["fromTable"], set()).add(r["toTable"])
+            links.setdefault(r["toTable"], set()).add(r["fromTable"])
+
+    def path(a: str, b: str) -> Optional[list[str]]:
+        """Tables joined by active relationships from a to b, or None."""
+        prev, todo = {a: None}, [a]
+        while todo:
+            cur = todo.pop(0)
+            if cur == b:
+                out = [b]
+                while prev[out[-1]] is not None:
+                    out.append(prev[out[-1]])
+                return out[::-1]
+            for n in links.get(cur, ()):
+                if n not in prev:
+                    prev[n] = cur
+                    todo.append(n)
+        return None
+
+    def keyish(n: str) -> bool:
+        """Named like a key: ID, CustomerID, Customer_Key, Order No, ProductCode, SKU."""
+        return bool(re.search(r"(?:^|[\s_\-.])(?:id|key|code|no|num|number|sku|guid)$", n, re.I)
+                    or re.search(r"[a-z0-9](?:ID|Id|Key|Code|No|Num|Number|SKU|Sku|Guid)$", n))
     cols = []
     for t in info.get("tables", []):
         for col in t.get("columns", []):
@@ -886,6 +1020,8 @@ def suggest_relationships(min_overlap: float = 0.8) -> list[dict]:
         for t2, c2, d2 in cols[i + 1:]:
             if t1 == t2 or d1 != d2 or norm(c1) != norm(c2) or "date" in d1 and c1 != c2:
                 continue
+            if d1 == "string" and not (keyish(c1) or keyish(c2)):
+                continue   # descriptive text (City, Name, Category): same values, but not a key
             if (t1, c1, t2, c2) in existing:
                 continue
             try:
@@ -903,9 +1039,16 @@ def suggest_relationships(min_overlap: float = 0.8) -> list[dict]:
                 if td == ttn and td:   # "to" side unique
                     coverage = inter / ff if ff else 0
                     if coverage >= min_overlap:
-                        out.append({"from_table": ft, "from_column": fc, "to_table": tt, "to_column": tc,
-                                    "cardinality": "one-to-one" if ff == ftn else "many-to-one",
-                                    "matchingValues": f"{coverage:.0%}"})
+                        item = {"from_table": ft, "from_column": fc, "to_table": tt, "to_column": tc,
+                                "cardinality": "one-to-one" if ff == ftn else "many-to-one",
+                                "matchingValues": f"{coverage:.0%}", "active": True}
+                        via = path(ft, tt)
+                        if via:
+                            item["active"] = False
+                            item["note"] = (f"{ft} and {tt} are already joined ({' -> '.join(via)}): a second active "
+                                            "path would be ambiguous. Create it with active=False and use "
+                                            "USERELATIONSHIP in the measures that need it, or skip it.")
+                        out.append(item)
                         break
     return out
 

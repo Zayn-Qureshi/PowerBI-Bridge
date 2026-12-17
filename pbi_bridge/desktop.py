@@ -305,6 +305,19 @@ class keep_user_focus:
         user32.GetWindowThreadProcessId(h, ctypes.byref(p))
         return p.value
 
+    def _mine(self, h) -> bool:
+        """h belongs to Power BI Desktop: its process, or a window inside/owned by Desktop's window (the report
+        canvas is a web view, 'Chrome Legacy Window', that can run in another process)."""
+        if not h:
+            return False
+        if self._pid_of(h) == self.pid:
+            return True
+        for flag in (2, 3):   # GA_ROOT, GA_ROOTOWNER
+            root = user32.GetAncestor(h, flag)
+            if root and (root == self.hwnd or self._pid_of(root) == self.pid):
+                return True
+        return False
+
     @staticmethod
     def _user_chose() -> bool:
         """A mouse button or Alt/Win held right now: Power BI came to the front because the user clicked it (window
@@ -323,10 +336,10 @@ class keep_user_focus:
     def _give_back(self, user_win: int) -> bool:
         """Never waits on Power BI (it can be busy for many seconds while loading): no thread attaching, async moves."""
         ok = bool(user32.SetForegroundWindow(user_win))
-        if not ok or self._pid_of(user32.GetForegroundWindow()) == self.pid:
+        if not ok or self._mine(user32.GetForegroundWindow()):
             user32.SwitchToThisWindow(user_win, True)
             time.sleep(0.08)
-            ok = self._pid_of(user32.GetForegroundWindow()) != self.pid
+            ok = not self._mine(user32.GetForegroundWindow())
         if ok and self.hwnd:
             user32.SetWindowPos(self.hwnd, 1, 0, 0, 0, 0, 0x0013 | 0x4000)   # bottom, no activation, async
         return ok
@@ -340,7 +353,7 @@ class keep_user_focus:
         user32.ShowWindowAsync(target, 4)   # SW_SHOWNOACTIVATE (a minimized window does not render)
         user32.SetWindowPos(target, 1, 0, 0, 0, 0, 0x0013 | 0x4000)
         time.sleep(0.1)
-        return self._pid_of(user32.GetForegroundWindow()) != self.pid
+        return not self._mine(user32.GetForegroundWindow())
 
     def _run(self):
         try:
@@ -353,7 +366,7 @@ class keep_user_focus:
 
     def _watch(self):
         user_win = self.user_win or user32.GetForegroundWindow()
-        if user_win and self._pid_of(user_win) == self.pid:
+        if user_win and self._mine(user_win):
             # Power BI is already in front. If the bridge put it there (no keyboard/mouse input since the last step
             # ended), the user's window is still the one to protect; otherwise the user chose Power BI.
             rec = _USER_WIN.get(self.pid)
@@ -369,7 +382,7 @@ class keep_user_focus:
         prev = user32.GetForegroundWindow()
         while not self._stop:
             h = user32.GetForegroundWindow()
-            if h and self._pid_of(h) == self.pid:
+            if h and self._mine(h):
                 if h != prev and failures == 0 and self._user_chose():
                     _focus_log("user switched to Power BI: guard off")
                     self.user_win = user_win
@@ -385,7 +398,7 @@ class keep_user_focus:
                         self.returned += 1
                         _focus_log("stepped aside (minimize/restore)")
                     time.sleep(0.1 if failures < 20 else 1.0)
-            elif h and self._pid_of(h) != self.pid:
+            elif h and not self._mine(h):
                 user_win = h   # follow the user's own switching
             prev = h
             time.sleep(0.03)
@@ -405,12 +418,12 @@ class keep_user_focus:
         self._stop = True
         if self._thread:
             self._thread.join(2.0)
-            if self.user_win and self._pid_of(self.user_win) != self.pid:
+            if self.user_win and not self._mine(self.user_win):
                 _USER_WIN[self.pid] = (self.user_win, self._last_input_tick())
             # one last check: Power BI must not be left in front of the user's window
             h = user32.GetForegroundWindow()
             uw = self.user_win
-            if (h and self._pid_of(h) == self.pid and uw and user32.IsWindow(uw) and self._pid_of(uw) != self.pid
+            if (h and self._mine(h) and uw and user32.IsWindow(uw) and not self._mine(uw)
                     and not self._user_chose()):
                 if not self._give_back(uw):
                     self._step_aside(h)
@@ -744,7 +757,7 @@ def close_report(report: Optional[str] = None, save_first: bool = True, timeout:
     elif not force:
         st = app_state(inst["pid"])
         if st and st.get("hasUnsavedChanges"):
-            raise DesktopError(f"UNSAVED_CHANGES: {inst['report']} has unsaved changes. Close with save_first=True, "
+            raise DesktopError(f"UNSAVED_CHANGES: {inst['report']} has unsaved changes. Close with save=True (keeps them), "
                                "or force=True to throw them away.")
     prefer = ("Save",) if save_first else ("Don't save", "Don't Save")
     with keep_user_focus(inst["pid"], inst["hwnd"]):
@@ -861,31 +874,107 @@ def cleanup_instances(close_untitled: bool = True) -> dict:
 
 # ---------------------------------------------------------------- report canvas (screen coordinates)
 
+_RV_CACHE: dict = {}   # Desktop window handle -> its report view pane (found once: the full search is slow)
+
+
+def _cls(e) -> str:
+    try:
+        return e.element_info.class_name or ""
+    except Exception:
+        return ""
+
+
+def _is_visual(e) -> bool:
+    c = _cls(e)
+    return c.startswith("visualContainer ") or c == "visualContainer"
+
+
+def _walk(root, match, max_depth: int = 16, into_visuals: bool = False) -> list:
+    """Elements under root for which match(e) is true, breadth first. Never looks inside the page canvas's
+    visuals (unless into_visuals): animated visuals change their accessibility tree on every frame, and walking
+    it can then take minutes."""
+    out, level, depth = [], [root], 0
+    while level and depth < max_depth:
+        nxt = []
+        for e in level:
+            try:
+                kids = e.children()
+            except Exception:
+                continue
+            for c in kids:
+                if match(c):
+                    out.append(c)
+                if into_visuals or not _is_visual(c):
+                    nxt.append(c)
+        level, depth = nxt, depth + 1
+    return out
+
+
+def _canvas_host(rv):
+    hits = _walk(rv, lambda e: "visualContainerHost" in _cls(e), max_depth=20)
+    return hits[0] if hits else None
+
+
+def _has_canvas(p) -> bool:
+    try:
+        return _canvas_host(p) is not None
+    except Exception:
+        return False
+
+
+def _report_panes(win, max_depth: int = 12) -> list:
+    """Panes named reportView.html, searched through the window's frame only: the search never goes into page
+    content (documents, visuals), whose accessibility tree can take minutes to walk while visuals animate."""
+    out, level, depth = [], [win], 0
+    while level and depth < max_depth:
+        nxt = []
+        for e in level:
+            try:
+                kids = e.children()
+            except Exception:
+                continue
+            for c in kids:
+                ct = c.element_info.control_type
+                if ct == "Pane" and "reportView.html" in (c.element_info.name or ""):
+                    out.append(c)
+                elif ct in ("Pane", "Window", "Custom", "Tab", "TabItem", "Group") and ct != "Document":
+                    nxt.append(c)
+        level, depth = nxt, depth + 1
+    return out
+
+
 def _report_view(win, tries: int = 6):
     """The WebView2 pane hosting the report canvas. UIA can return a partial tree right after the window
     is focused or a page changes, so retry briefly."""
+    hwnd = win.handle
+    cached = _RV_CACHE.get(hwnd)
+    if cached is not None and _has_canvas(cached):
+        return cached
     seen = []
     for _ in range(tries):
         try:
-            panes = [p for p in win.descendants(control_type="Pane")
-                     if "reportView.html" in (p.element_info.name or "")]
+            panes = _report_panes(win)
         except Exception:
             panes = []
         best = [p for p in panes if (p.element_info.class_name or "") == "Chrome_WidgetWin_1"] or panes
         for p in best:
-            try:
-                if any("visualContainerHost" in (g.element_info.class_name or "") for g in p.descendants(control_type="Group")):
-                    return p
-            except Exception:
-                continue
+            if _has_canvas(p):
+                _RV_CACHE[hwnd] = p
+                return p
         seen = [(p.element_info.class_name, (p.element_info.name or "")[:60]) for p in panes]
         time.sleep(1.0)
     raise DesktopError(f"Report view not found (is Desktop on Report view with a page showing?). Panes: {seen[:4]}")
 
 
-def canvas(report: Optional[str] = None, focus: bool = False) -> dict:
+_HOST_RECTS: dict = {}   # (window, window rect, page) -> canvas rectangle seen there last time
+
+
+def canvas(report: Optional[str] = None, focus: bool = False, rect_only_key: Optional[str] = None) -> dict:
     """Screen rectangle of the page canvas and of every visual container (physical pixels).
-    focus=True brings Desktop to the front (only for real mouse clicks/hovers); otherwise it stays where it is."""
+    focus=True brings Desktop to the front (only for real mouse clicks/hovers); otherwise it stays where it is.
+    rect_only_key (the page id): the caller needs only the canvas rectangle; when it was seen before for this
+    window, size and page, no accessibility call is made (those can take minutes while visuals animate after a
+    cross-filter); 'visuals' then holds rectangles and labels but no elements."""
     _require_win()
     from pywinauto import Desktop
 
@@ -894,19 +983,22 @@ def canvas(report: Optional[str] = None, focus: bool = False) -> dict:
         _focus(inst["hwnd"])
     else:
         _show_without_focus(inst["hwnd"])
+    key = (inst["hwnd"], tuple(window_rect(inst["hwnd"])), rect_only_key) if rect_only_key else None
+    if key in _HOST_RECTS:
+        host_rect, boxes = _HOST_RECTS[key]
+        return {"inst": inst, "rv": None, "host": host_rect, "visuals": [dict(v) for v in boxes], "cached": True}
     win = Desktop(backend="uia").window(handle=inst["hwnd"])
     rv = _report_view(win)
-    host, visuals = None, []
-    for e in rv.descendants(control_type="Group"):
-        cls = e.element_info.class_name or ""
-        if host is None and "visualContainerHost" in cls:
-            host = e
-        elif cls.startswith("visualContainer ") or cls == "visualContainer":
-            r = e.rectangle()
-            visuals.append({"label": (e.element_info.name or "").strip(), "rect": (r.left, r.top, r.right, r.bottom), "element": e})
+    host, visuals = _canvas_host(rv), []
+    for e in (_walk(host, _is_visual, max_depth=4) if host is not None else []):
+        r = e.rectangle()
+        visuals.append({"label": (e.element_info.name or "").strip(), "rect": (r.left, r.top, r.right, r.bottom), "element": e})
     if host is None:
         raise DesktopError("Page canvas not found (is a report page showing?).")
     r = host.rectangle()
+    if key:   # rectangles and labels only: the elements themselves go stale
+        _HOST_RECTS[key] = ((r.left, r.top, r.right, r.bottom),
+                            [{"label": v["label"], "rect": v["rect"]} for v in visuals])
     return {"inst": inst, "rv": rv, "host": (r.left, r.top, r.right, r.bottom), "visuals": visuals}
 
 
@@ -928,23 +1020,68 @@ def match_container(cv: dict, rect: tuple[int, int, int, int]) -> Optional[dict]
     return best if best and iou(best["rect"], rect) > 0.3 else None
 
 
-def goto_page(report: Optional[str], display_name: str) -> bool:
-    """Click the page tab with this name in Report view."""
+def _unfocus_tab(rv) -> None:
+    """Move keyboard focus from the page tab to the report canvas: a focused tab shows its name as a tooltip over
+    the page as soon as Desktop comes to the front (it would end up in screenshots)."""
+    try:
+        host = _canvas_host(rv) or rv
+        host.set_focus()
+    except Exception:
+        pass
+
+
+def _is_selected_tab(e) -> bool:
+    try:
+        if e.is_selected():
+            return True
+    except Exception:
+        pass
+    return "selected" in (e.element_info.class_name or "").split()
+
+
+_TAB_CACHE: dict = {}   # (Desktop window, page name) -> its page tab element
+
+
+def goto_page(report: Optional[str], display_name: str, unfocus: bool = False) -> bool:
+    """Click the page tab with this name in Report view. unfocus: then move keyboard focus to the canvas (only
+    when Desktop is about to come to the front anyway, for a real click or hover: focusing can activate it)."""
     _require_win()
     from pywinauto import Desktop
 
     inst = find_instance(report)
+    want = display_name.strip().lower()
+    tab = _TAB_CACHE.get((inst["hwnd"], want))
+    if tab is not None:
+        try:
+            if _is_selected_tab(tab):
+                return True   # this page is showing: no tree walk (slow while visuals animate)
+        except Exception:
+            _TAB_CACHE.pop((inst["hwnd"], want), None)
     _show_without_focus(inst["hwnd"])
     with keep_user_focus(inst["pid"], inst["hwnd"]):
         rv = _report_view(Desktop(backend="uia").window(handle=inst["hwnd"]))
+        # page tabs sit outside the canvas: walk everything but the visuals, once
+
+        def _named(e) -> bool:
+            try:
+                return (e.element_info.name or "").strip().lower() == want
+            except Exception:
+                return False
+        named = _walk(rv, _named)
         for ct in ("TabItem", "ListItem", "Button", "Text"):
-            for e in rv.descendants(control_type=ct):
+            for e in [x for x in named if x.element_info.control_type == ct]:
                 if (e.element_info.name or "").strip().lower() != display_name.lower():
                     continue
+                if ct == "TabItem":
+                    _TAB_CACHE[(inst["hwnd"], want)] = e
+                if ct == "TabItem" and _is_selected_tab(e):
+                    return True   # already showing: selecting it again only gives the tab focus (and its tooltip)
                 for how in ("select", "invoke"):
                     try:
                         getattr(e, how)()
                         time.sleep(1.5)
+                        if unfocus:
+                            _unfocus_tab(rv)
                         return True
                     except Exception:
                         continue
@@ -1024,6 +1161,11 @@ def _changed_px(a, b, threshold: int = 12) -> int:
     return sum(1 for px in ImageChops.difference(a, b).getdata() if px > threshold)
 
 
+# Visuals seen never to stop moving (an endless animation), per Desktop window: the next screenshot doesn't wait
+# for them again (it still says they move). A visual drops off the list once it is seen standing still.
+_RESTLESS: dict[int, set[str]] = {}
+
+
 def wait_settled(bbox, hwnd: int, containers: list[dict], timeout: float = 10.0, interval: float = 0.25,
                  grace: float = 2.5):
     """Wait per visual: each container is watched on its own and counts as settled after two quiet frames in a row.
@@ -1045,6 +1187,18 @@ def wait_settled(bbox, hwnd: int, containers: list[dict], timeout: float = 10.0,
     def small(img, box):
         w, h = box[2] - box[0], box[3] - box[1]
         return img.crop(box).convert("L").resize((max(8, min(120, w // 4)), max(8, min(80, h // 4))))
+
+    restless = _RESTLESS.setdefault(hwnd, set())
+    known = {i for i, rg in enumerate(regions) if rg["label"] in restless}
+
+    def finish(img, moving_idx: list[int], settled: bool):
+        for i, rg in enumerate(regions):
+            if i in moving_idx:
+                restless.add(rg["label"])
+            else:
+                restless.discard(rg["label"])
+        labels = [regions[i]["label"] for i in moving_idx]
+        return img, {"settled": settled, "seconds": round(time.time() - t0, 1), "stillMoving": labels}
 
     prev = _grab(bbox, hwnd)
     quiet = {i: 0 for i in range(len(regions))}
@@ -1068,13 +1222,14 @@ def wait_settled(bbox, hwnd: int, containers: list[dict], timeout: float = 10.0,
         prev = cur
         moving = [i for i in range(len(regions)) if i not in settled_at]
         if not moving:
-            return cur, {"settled": True, "seconds": round(time.time() - t0, 1), "stillMoving": []}
+            return finish(cur, [], True)
+        if set(moving) <= known and time.time() - t0 > 1.0:
+            # only visuals already known to animate forever are moving: don't wait for them again
+            return finish(cur, moving, False)
         last_settle = max(settled_at.values(), default=t0)
         if len(moving) < len(regions) and time.time() - max(last_settle, t0 + 1.0) > grace:
-            return cur, {"settled": False, "seconds": round(time.time() - t0, 1),
-                         "stillMoving": [regions[i]["label"] for i in moving]}
-    moving = [regions[i]["label"] for i in range(len(regions)) if i not in settled_at]
-    return prev, {"settled": not moving, "seconds": round(time.time() - t0, 1), "stillMoving": moving}
+            return finish(cur, moving, False)
+    return finish(prev, [i for i in range(len(regions)) if i not in settled_at], False)
 
 
 def screenshot_canvas(cv: dict, max_width: int = 1600, timeout: float = 10.0) -> tuple[bytes, dict]:
@@ -1087,6 +1242,40 @@ def window_rect(hwnd: int) -> tuple[int, int, int, int]:
     rect = wintypes.RECT()
     user32.GetWindowRect(hwnd, ctypes.byref(rect))
     return rect.left, rect.top, rect.right, rect.bottom
+
+
+def changed_boxes(area, before_pair, after, threshold: int = 28, cell: int = 4) -> list[tuple[int, int, int, int]]:
+    """Screen boxes of what appeared between before_pair (two frames taken a moment apart, BEFORE an action) and
+    after, one box per separate region; pixels that were already changing on their own (animations) are left out."""
+    from PIL import ImageChops, ImageFilter
+    b1, b2 = (x.convert("L") for x in before_pair)
+    a = after.convert("L")
+    if not (b1.size == b2.size == a.size):
+        return []
+    cut = (lambda v: 255 if v > threshold else 0)
+    moving = ImageChops.difference(b1, b2).point(cut).filter(ImageFilter.MaxFilter(15))
+    new = ImageChops.subtract(ImageChops.difference(b2, a).point(cut), moving).filter(ImageFilter.MinFilter(3))
+    if not new.getbbox():
+        return []
+    w, h = max(1, new.width // cell), max(1, new.height // cell)
+    small = new.resize((w, h)).point(lambda v: 255 if v > 0 else 0)
+    px, seen, boxes = small.load(), set(), []
+    for y0 in range(h):
+        for x0 in range(w):
+            if px[x0, y0] == 0 or (x0, y0) in seen:
+                continue
+            stack, box = [(x0, y0)], [x0, y0, x0, y0]
+            seen.add((x0, y0))
+            while stack:
+                cx, cy = stack.pop()
+                box = [min(box[0], cx), min(box[1], cy), max(box[2], cx), max(box[3], cy)]
+                for nx, ny in ((cx + 1, cy), (cx - 1, cy), (cx, cy + 1), (cx, cy - 1)):
+                    if 0 <= nx < w and 0 <= ny < h and px[nx, ny] and (nx, ny) not in seen:
+                        seen.add((nx, ny))
+                        stack.append((nx, ny))
+            boxes.append((area[0] + box[0] * cell, area[1] + box[1] * cell,
+                          area[0] + (box[2] + 1) * cell, area[1] + (box[3] + 1) * cell))
+    return boxes
 
 
 def screenshot_region(bbox, hwnd: int, max_width: int = 1600, stable: bool = True, timeout: float = 8.0) -> tuple[bytes, bool]:
@@ -1124,6 +1313,28 @@ def click_at(x: int, y: int, double: bool = False, right: bool = False) -> None:
     time.sleep(0.8)
 
 
+def cursor_pos() -> Optional[tuple[int, int]]:
+    """Where the user's mouse pointer is now (None when it can't be read)."""
+    if not IS_WIN:
+        return None
+    pt = wintypes.POINT()
+    return (pt.x, pt.y) if user32.GetCursorPos(ctypes.byref(pt)) else None
+
+
+def put_cursor(pos: Optional[tuple[int, int]]) -> None:
+    """Put the mouse pointer back where it was before a click or hover of ours."""
+    if pos:
+        user32.SetCursorPos(int(pos[0]), int(pos[1]))
+
+
+def park_cursor(hwnd: int) -> None:
+    """Move the pointer off the report canvas (to the middle of Desktop's title bar) so no hover effect or
+    tooltip of ours ends up in the next screenshot."""
+    l, t, r, _b = window_rect(hwnd)
+    user32.SetCursorPos(int((l + r) // 2), int(t + 8))
+    time.sleep(0.4)
+
+
 def hover_at(x: int, y: int, seconds: float = 1.2) -> None:
     from pywinauto import mouse
     mouse.move(coords=(x - 3, y - 3))
@@ -1131,10 +1342,13 @@ def hover_at(x: int, y: int, seconds: float = 1.2) -> None:
     time.sleep(seconds)
 
 
-def click_text_in(element, text: str, ctrl: bool = False) -> bool:
-    """Click the descendant of a visual container whose accessible name is text (slicer items, buttons)."""
+def click_text_in(element, text: str, ctrl: bool = False, exclude: Optional[set] = None) -> bool:
+    """Click the descendant of a visual container whose accessible name is text (slicer items, buttons).
+    exclude: names that are not items (a slicer's header), never clicked."""
     from pywinauto import keyboard
     want = text.strip().lower()
+    if want in {x.strip().lower() for x in (exclude or ())}:
+        return False
     cands = [e for e in element.descendants() if (e.element_info.name or "").strip().lower() == want]
     if not cands:
         cands = [e for e in element.descendants() if (e.element_info.name or "").strip().lower().startswith(want)]

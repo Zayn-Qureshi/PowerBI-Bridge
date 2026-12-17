@@ -8,6 +8,8 @@ import re
 # (code, pattern in the error text, next step)
 RULES: list[tuple[str, str, str]] = [
     ("NOT_CONNECTED", r"NOT_CONNECTED|no longer open on port", "Call status() (or connect(report=...)) to connect again."),
+    ("NEEDS_REFRESH", r"does not hold any data because it needs to be recalculated or refreshed",
+     "Load the data: desktop(action='refresh'), then run the query again."),
     ("CONNECTION_LOST_DURING_SAVE", r"CONNECTION_LOST_DURING_SAVE", "Check describe_model to see whether the change landed before repeating it."),
     ("NO_DESKTOP", r"Power BI Desktop is not running|No Power BI Desktop report is open", "Open the report: open_report(pbip_path)."),
     ("MULTIPLE_REPORTS", r"Several reports are open", "Say which one: connect(report='Name')."),
@@ -17,10 +19,14 @@ RULES: list[tuple[str, str, str]] = [
     ("REPORT_OPEN", r"is open in Power BI Desktop", "Use edit_report(steps=[...]) (closes, edits, reopens), or close_report() first."),
     ("NO_PROJECT", r"No project set|No \.pbip file|Not a \.pbip file", "Call find_projects() then set_project(path)."),
     ("PBIR_LEGACY", r"PBIR-Legacy|old PBIR", "In Desktop: Options > Preview features > enable PBIR, then save the project again."),
+    ("NAME_CONFLICT", r"NAME_CONFLICT|already exists|with the same name", "Pick another name, or change the existing object instead."),
+    ("AMBIGUOUS_PATH", r"ambiguous paths?", "Create the relationship inactive (active=False) and use USERELATIONSHIP in the measures that need it, or remove the other path."),
+    ("BAD_QUERY", r"BAD_QUERY|mining model", "DAX queries start with EVALUATE (e.g. EVALUATE 'Sales'); DMV queries are SELECT ... FROM $SYSTEM.<view>."),
+    ("INVALID_ARGUMENT", r"INVALID_ARGUMENT|must be one of|must be #RRGGBB|Colour must be|Give either|scope must be", "Fix the argument as the message says and retry."),
     ("DIALOG_WAITING", r"did not close within|No refresh detected|dialog", "A Desktop dialog is waiting: call doctor(windows=True) to see it."),
     ("VIEW_NOT_READY", r"Report view not found|Page canvas not found", "Switch Desktop to Report view (or wait for it to finish loading) and retry."),
-    ("NOT_FOUND", r"(Page|Visual|Measure|Column|Table|Backup|Role) not found|No open report matches|not found:", "List what exists: list_pages / list_visuals / describe_model."),
-    ("DAX_ERROR", r"cannot be found or may not be used|syntax|The expression|DAX|semantic error|Query \(\d+, \d+\)", "Check names with describe_model and test with validate_dax / run_dax_query."),
+    ("NOT_FOUND", r"(Page|Visual|Measure|Column|Table|Backup|Role|Field|Undo point|Relationship) not found|No open report matches|not found:|No item |has no partition", "List what exists: list_pages / list_visuals / describe_model."),
+    ("DAX_ERROR", r"DAX_ERROR|Calculation error|MdxScript|cannot be found or may not be used|syntax|The expression|DAX|semantic error|Query \(\d+, \d+\)", "Check names with describe_model and test with validate_dax / run_dax_query."),
     ("PROJECT_LOCKED", r"PROJECT_LOCKED", "Another AI app or window is editing this report: finish there, or wait two minutes."),
     ("BAD_ARGUMENTS", r"unexpected keyword argument|missing \d+ required", "Fix the arguments as the message says and retry."),
     ("FILE_LOCKED", r"FILE_LOCKED|being used by another process|Access is denied|PermissionError|WinError 32|WinError 5", "Close other programs using the file (OneDrive sync, editors), then retry."),
@@ -30,20 +36,31 @@ RULES: list[tuple[str, str, str]] = [
 ]
 
 
+def _modern(text: str) -> str:
+    """Old single-purpose tool names in a message -> the tool calls the AI apps actually see."""
+    try:
+        from .tools import modernize
+        return modernize(text)
+    except Exception:   # tools not built (e.g. a unit test importing errors alone)
+        return text
+
+
 def explain(e: BaseException) -> str:
     msg = str(e).strip() or type(e).__name__
     if msg.startswith("["):
-        return msg   # already explained
+        return _modern(msg)   # already explained
     lead = re.match(r"([A-Z_]{4,}):", msg)   # a message that names its own code wins
     for code, pat, step in sorted(RULES, key=lambda r: not (lead and r[0] == lead.group(1))):
         if (lead and code == lead.group(1)) or re.search(pat, msg, re.I):
             msg = re.sub(r"^" + code + r":\s*", "", msg)
-            return f"[{code}] {msg}\nNext step: {step}"
-    return f"[ERROR] {msg}\nNext step: run doctor() if this keeps happening."
+            return _modern(f"[{code}] {msg}\nNext step: {step}")
+    return _modern(f"[ERROR] {msg}\nNext step: read the message above; if it looks like a PowerBI-Bridge problem "
+                   "rather than a problem with the request, run doctor().")
 
 
-def wrap_tools(mcp, on_error=None) -> int:
-    """Wrap every registered tool so failures come back as explained errors."""
+def wrap_tools(mcp, on_error=None, on_start=None, on_end=None) -> int:
+    """Wrap every registered tool so failures come back as explained errors. on_start runs before every call,
+    on_error (with the exception) after a failed one, before the error is explained."""
     n = 0
     for tool in mcp._tool_manager.list_tools():
         fn = tool.fn
@@ -53,12 +70,25 @@ def wrap_tools(mcp, on_error=None) -> int:
         def make(f):
             @functools.wraps(f)
             def wrapped(*a, **k):
+                if on_start:
+                    on_start()
                 try:
                     return f(*a, **k)
                 except Exception as e:
+                    note = None
                     if on_error:
-                        on_error(e)
-                    raise RuntimeError(explain(e)) from e
+                        try:
+                            note = on_error(e)
+                        except Exception as cleanup:   # never hide the real error behind a cleanup failure
+                            note = f"(Cleanup after the error also failed: {str(cleanup)[:200]})"
+                    msg = explain(e)
+                    raise RuntimeError(msg + (f"\n{note}" if note else "")) from e
+                finally:
+                    if on_end:
+                        try:
+                            on_end()
+                        except Exception:
+                            pass
             wrapped._explained = True
             return wrapped
 
