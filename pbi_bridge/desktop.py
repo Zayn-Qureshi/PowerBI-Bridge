@@ -891,6 +891,80 @@ def list_windows(report: Optional[str] = None) -> list[dict]:
     return out
 
 
+def _user_settings_zips() -> list[Path]:
+    """Desktop's user settings (its Recent list lives in there): MSI and Microsoft Store installs."""
+    out = [Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "Power BI Desktop" / "User.zip",
+           Path.home() / "Microsoft" / "Power BI Desktop Store App" / "User.zip"]
+    return [p for p in out if p.is_file()]
+
+
+def forget_recent(paths: Optional[list] = None, missing: bool = False, gone_like: Optional[list] = None) -> list[str]:
+    """Take files off Power BI Desktop's Recent list: the given paths; (missing=True) every listed file that no
+    longer exists; (gone_like) listed files that no longer exist and whose path contains one of these texts (the
+    bridge's own temp copies, e.g. 'pbi-bridge-compat-'; clicking one shows 'Required artifact is missing').
+    Pinned entries are kept. Only while no Desktop is running: Desktop rewrites the list when it exits.
+    Returns the removed paths."""
+    import html
+    import json
+    import re
+    import zipfile
+    if _desktop_procs():
+        return []
+    drop = {os.path.normcase(os.path.abspath(str(p))) for p in (paths or [])}
+    removed: list[str] = []
+    for zpath in _user_settings_zips():
+        with zipfile.ZipFile(zpath) as z:
+            members = [(i, z.read(i.filename)) for i in z.infolist()]
+        changed = False
+        out_members = []
+        for info, data in members:
+            if info.filename.replace("\\", "/").lower() == "userinterface/settings.xml":
+                text = data.decode("utf-8-sig")
+                m = re.search(r'(<Entry Type="FileHistory" Value="s)(.*?)(" />)', text)
+                if m:
+                    items = json.loads(html.unescape(m.group(2)))
+                    keep = []
+                    for it in items:
+                        p = str(it.get("filePath") or "")
+                        absent = bool(p) and not it.get("pinned") and not os.path.exists(p)
+                        gone = os.path.normcase(os.path.abspath(p)) in drop or (absent and (
+                            missing or any(g.lower() in p.lower() for g in (gone_like or []))))
+                        (removed.append(p) if gone else keep.append(it))
+                    if len(keep) != len(items):
+                        value = _history_value(keep)
+                        text = text[:m.start(2)] + value + text[m.end(2):]
+                        bom = b"\xef\xbb\xbf" if data.startswith(b"\xef\xbb\xbf") else b""
+                        data = bom + text.encode("utf-8")
+                        changed = True
+            out_members.append((info, data))
+        if changed:
+            tmp = zpath.with_name(zpath.name + ".bridge-tmp")
+            with zipfile.ZipFile(tmp, "w") as z:
+                for info, data in out_members:
+                    z.writestr(info, data, compress_type=info.compress_type)
+            os.replace(tmp, zpath)
+    return removed
+
+
+def _history_value(items: list) -> str:
+    """The FileHistory list as Desktop writes it: .NET JSON (dates as \\/Date(ms)\\/), XML-escaped."""
+    import html
+    import json
+    import re
+    text = json.dumps(items, separators=(",", ":"), ensure_ascii=False)
+    text = re.sub(r'"/Date\((-?\d+)\)/"', r'"\\/Date(\1)\\/"', text)
+    return html.escape(text, quote=False).replace('"', "&quot;")
+
+
+def _desktop_procs() -> list:
+    import psutil
+    out = []
+    for p in psutil.process_iter(["name"]):
+        if (p.info.get("name") or "").lower() == "pbidesktop.exe":
+            out.append(p)
+    return out
+
+
 def cleanup_instances(close_untitled: bool = True) -> dict:
     """Close blank 'Untitled' Desktop windows (without saving) and report duplicate windows of one report."""
     _require_win()

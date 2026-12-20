@@ -152,6 +152,7 @@ def assess(installed: Optional[str] = None, record: Optional[dict] = None) -> di
 # ---------------------------------------------------------------- the compatibility check
 
 CHECK_NAME = "PBIBridgeCompatCheck"
+RECENT_MARK = "pbi-bridge-compat-"   # the sample's temp folder name; also how its old Recent entries are found
 
 
 def sample_dir() -> Path:
@@ -187,7 +188,7 @@ def run_check(say=print) -> dict:
         raise RuntimeError(f"The sample report is missing ({src}).")
     if desktop.is_open(CHECK_NAME):
         raise RuntimeError(f"A report named {CHECK_NAME} is already open in Power BI Desktop: close it first.")
-    work = Path(tempfile.mkdtemp(prefix="pbi-bridge-compat-"))
+    work = Path(tempfile.mkdtemp(prefix=RECENT_MARK))
     for part in ("Sample.Report", "Sample.SemanticModel"):
         shutil.copytree(src / part, work / part)
     shutil.copy2(src / "Sample.pbip", work / f"{CHECK_NAME}.pbip")
@@ -319,6 +320,10 @@ def run_check(say=print) -> dict:
             say(f"  (closing the sample report failed: {e})")
         shutil.rmtree(work, ignore_errors=True)
         shutil.rmtree(DATA / "model_snapshots" / CHECK_NAME, ignore_errors=True)   # its undo points
+        try:   # keep the deleted sample (and earlier runs' samples) off Desktop's Recent list
+            desktop.forget_recent([pbip], gone_like=[RECENT_MARK])
+        except Exception:
+            pass
     passed = bool(results) and all(r["ok"] for r in results)
     newer = sorted(f"{k} {v} (tested {TESTED_SCHEMAS[k]})" for k, v in written.items()
                    if k in TESTED_SCHEMAS and version_tuple(v) > version_tuple(TESTED_SCHEMAS[k]))

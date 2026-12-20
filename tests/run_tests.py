@@ -686,6 +686,43 @@ def t_lane(tmp: Path, copy: Path):
     assert "FAILED" in compat.assess("9.0.0.0", {"desktop": "9.0.0.0", "passed": False})["message"]
     assert compat.assess("1.0.0.0", {})["status"] == "ok"
     assert (compat.sample_dir() / "Sample.pbip").is_file()
+    # Desktop's Recent list: deleted test copies are removed, everything else is kept as Desktop wrote it
+    import html as _html
+    import json as _json
+    import zipfile
+    from pbi_bridge import desktop
+    real = tmp / "real.pbip"
+    real.write_text("{}", encoding="utf-8")
+    entries = [{"filePath": str(real), "id": "1", "lastAccessedDate": "/Date(1797757691900)/", "pinned": False},
+               {"filePath": str(tmp / "pbi-bridge-compat-x" / "A.pbip"), "id": "2",
+                "lastAccessedDate": "/Date(1797757691901)/", "pinned": False},
+               {"filePath": str(tmp / "pbi-bridge-compat-y" / "B.pbip"), "id": "3",
+                "lastAccessedDate": "/Date(1797757691902)/", "pinned": True},
+               {"filePath": str(tmp / "users-own-moved" / "C.pbix"), "id": "4",
+                "lastAccessedDate": "/Date(1797757691903)/", "pinned": False}]
+    xml = ('<?xml version="1.0" encoding="utf-8"?><UISettingsConfig><Entries><Entry Type="Other" Value="l0" />'
+           f'<Entry Type="FileHistory" Value="s{desktop._history_value(entries)}" /></Entries></UISettingsConfig>')
+    fake = tmp / "User.zip"
+    with zipfile.ZipFile(fake, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("UserInterface/Settings.xml", b"\xef\xbb\xbf" + xml.encode("utf-8"))
+        z.writestr("Credentials/Credentials.bin", b"\x00secret\x01")
+    old_zips, old_procs = desktop._user_settings_zips, desktop._desktop_procs
+    desktop._user_settings_zips = lambda: [fake]
+    try:
+        desktop._desktop_procs = lambda: ["running"]
+        assert desktop.forget_recent(gone_like=["pbi-bridge-compat-"]) == [], "changed the list while Desktop runs"
+        desktop._desktop_procs = lambda: []
+        gone = desktop.forget_recent(gone_like=["pbi-bridge-compat-"])
+        assert gone == [str(tmp / "pbi-bridge-compat-x" / "A.pbip")], gone
+        with zipfile.ZipFile(fake) as z:
+            assert z.read("Credentials/Credentials.bin") == b"\x00secret\x01"
+            text = z.read("UserInterface/Settings.xml")
+        assert text.startswith(b"\xef\xbb\xbf") and b'<Entry Type="Other" Value="l0" />' in text
+        left = _json.loads(_html.unescape(text.decode("utf-8-sig").split('Value="s')[1].split('" />')[0]))
+        assert [e["id"] for e in left] == ["1", "3", "4"], left            # pinned and other missing files kept
+        assert "\\/Date(1797757691900)\\/" in text.decode("utf-8-sig")    # Desktop's own date format
+    finally:
+        desktop._user_settings_zips, desktop._desktop_procs = old_zips, old_procs
     assert compat.newer_schemas(copy.parent / f"{copy.stem}.Report" / "definition") == []
     return f"status answered in {during:.1f} s during a slow call; given up after {gave_up:.1f} s"
 
@@ -742,6 +779,12 @@ def main() -> int:
     finally:
         if "--keep" not in sys.argv:
             shutil.rmtree(tmp, ignore_errors=True)
+            if "--live" in sys.argv:   # the deleted copy (and older runs' copies) off Desktop's Recent list
+                try:
+                    from pbi_bridge import desktop
+                    desktop.forget_recent([copy], gone_like=["pbi-bridge-test-"])
+                except Exception:
+                    pass
     print()
     for name, ok, note in RESULTS:
         print(f"{'PASS' if ok else 'FAIL'}  {name}  {note}")
