@@ -398,8 +398,10 @@ def _after_edit(p: rpt.ReportProject, backup_id: str, fields: dict) -> dict:
 @mcp.tool()
 def status() -> dict:
     """Open Power BI Desktop reports, current connection and current project. Auto-connects if exactly one report is open."""
+    from . import lane
+    busy = lane.stuck()
     inst = desktop.list_instances() if desktop.IS_WIN else []
-    if S.conn is None and len([i for i in inst if i["port"]]) == 1:
+    if not busy and S.conn is None and len([i for i in inst if i["port"]]) == 1:
         try:
             _conn()
         except Exception:
@@ -413,11 +415,23 @@ def status() -> dict:
             if st["currentFilePath"].lower().endswith(".pbix"):
                 item["note"] = desktop.PBIX_GUIDE
         reports.append(item)
-    return {
+    out = {
         "openReports": reports,
         "connectedTo": S.conn.label if S.conn else None,
         "project": str(S.project.pbip) if S.project else None,
     }
+    try:
+        from . import compat
+        c = compat.assess()
+        if c["status"] == "warn":
+            out["compatibility"] = c["message"]
+    except Exception:
+        pass
+    if busy:
+        out["busy"] = (f"The earlier call {busy['label']} is still waiting on Power BI Desktop ({busy['seconds']} s, "
+                       f"at: {busy['step'] or 'unknown step'}). Other calls wait until it ends; if a dialog is open "
+                       "in Desktop, answer it.")
+    return out
 
 
 @mcp.tool()
@@ -1357,6 +1371,26 @@ def _on_error(e: BaseException) -> Optional[str]:
 
 # the AI apps see a few broad tools with an `action` (pbi_bridge/tools.py); the functions above stay as they are
 from . import tools as _tools  # noqa: E402
+_PID_BY_PORT: dict[int, int] = {}
+
+
+def _desktop_dirty(port: int) -> Optional[bool]:
+    """Power BI Desktop's own "unsaved changes" flag for the report on this port (None: cannot be read)."""
+    import psutil
+    pid = _PID_BY_PORT.get(port)
+    if pid is None or not psutil.pid_exists(pid):
+        pid = next((i["pid"] for i in desktop.list_instances() if i["port"] == port), None)
+        if pid is None:
+            return None
+        _PID_BY_PORT[port] = pid
+    st = desktop.app_state(pid, timeout=2) if desktop.bridge_available(pid) else None
+    return None if st is None else st.get("hasUnsavedChanges")
+
+
+tom.DESKTOP_DIRTY = _desktop_dirty if desktop.IS_WIN else None
+
+from . import lane as _lane
+_lane.prepare()   # before any tool call: COM threading mode for the worker threads
 _tools.build(mcp, _on_error, _on_start, _on_end)
 HIDDEN_TOOLS = _tools.ORIGINALS   # older name, kept for callers
 

@@ -12,7 +12,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from .paths import LIB_DIR
 _LOADED = False
@@ -23,6 +23,56 @@ System: Any = None
 
 class ModelError(Exception):
     pass
+
+
+# seconds a DAX query may run before the engine cancels it: below the tools' own deadlines (lane.DEADLINES),
+# so a slow query ends with a clear engine error instead of the call being given up
+QUERY_TIMEOUT = 280
+
+
+_TOUCH = "PBIBridge_unsaved"
+# set by the server: port -> Power BI Desktop's own "unsaved changes" flag (None when it cannot be read)
+DESKTOP_DIRTY: Optional[Callable[[int], Optional[bool]]] = None
+
+
+def mark_unsaved(model: Any, port: Optional[int] = None) -> None:
+    """Make Power BI Desktop know it has unsaved changes. Desktop does not count changes made through the engine
+    (measures created, changed or deleted) as unsaved, so its save then writes nothing and a later reload or
+    reopen brings back what was deleted. A model annotation added does count, once Desktop has processed it (it
+    handles engine changes with a delay: removed again at once, the two cancel out). So: add it, wait until
+    Desktop reports unsaved changes, remove it; nothing is left behind. Skipped when Desktop already has unsaved
+    changes. Best effort: never fails the change it follows."""
+    def dirty() -> Optional[bool]:
+        try:
+            return DESKTOP_DIRTY(port) if (DESKTOP_DIRTY and port) else None
+        except Exception:
+            return None
+    try:
+        known = dirty()
+        if known is True:
+            return
+        a = T.Annotation()
+        a.Name = _TOUCH
+        a.Value = "1"
+        model.Annotations.Add(a)
+        model.SaveChanges()
+        if known is None:   # the flag cannot be read here: a gap that was measured to be enough
+            time.sleep(1.0)
+        else:
+            end = time.time() + 3.0
+            while time.time() < end:
+                time.sleep(0.25)
+                if dirty() is True:
+                    break
+        model.Annotations.Remove(_TOUCH)
+        model.SaveChanges()
+    except Exception:
+        try:
+            if model.Annotations.Contains(_TOUCH):
+                model.Annotations.Remove(_TOUCH)
+                model.SaveChanges()
+        except Exception:
+            pass
 
 
 class NotConnected(ModelError):
@@ -140,6 +190,7 @@ class Connection:
     def save(self, model: Any) -> None:
         try:
             model.SaveChanges()
+            mark_unsaved(model, self.port)
         except Exception as e:
             try:
                 model.UndoLocalChanges()
@@ -177,6 +228,7 @@ class Connection:
             conn.Open()
             cmd = conn.CreateCommand()
             cmd.CommandText = dax
+            cmd.CommandTimeout = QUERY_TIMEOUT   # the engine cancels a runaway query itself
             reader = cmd.ExecuteReader()
             cols = [str(reader.GetName(i)) for i in range(reader.FieldCount)]
             rows, total = [], 0
@@ -925,7 +977,13 @@ def execute_tmsl(conn: Connection, tmsl: str) -> dict:
                 msgs.append(str(m.Description))
                 if type(m).__name__ == "XmlaError":
                     errors = True
-        return {"ok": not errors, "messages": msgs}
+    if not errors and not (isinstance(cmd, dict) and set(cmd) == {"refresh"}):   # a data refresh changes no definition
+        try:
+            with conn.model() as (_db, model):   # definition changed outside Connection.save: tell Desktop
+                mark_unsaved(model, conn.port)
+        except Exception:
+            pass
+    return {"ok": not errors, "messages": msgs}
 
 
 def refresh_model(conn: Connection, tables: Optional[list[str]] = None, kind: str = "full") -> dict:

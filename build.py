@@ -85,6 +85,7 @@ def build_exe() -> Path:
         "--version-file", str(version_file(__version__)),
         "--name", NAME, "--icon", str(ROOT / "assets" / "icon.ico"), "--distpath", str(DIST), "--workpath", str(ROOT / "build"), "--specpath", str(ROOT / "build"),
         "--add-data", f"{ROOT / 'lib'};lib",
+        "--add-data", f"{ROOT / 'tests' / 'sample'};compat_sample",   # the --compat-check report
         "--collect-all", "pythonnet", "--collect-all", "clr_loader", "--collect-all", "webview",
         "--collect-submodules", "pywinauto",
         "--collect-data", "jsonschema_specifications",

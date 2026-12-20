@@ -8,6 +8,8 @@ __pycache__/
 # data the program writes while running (not source)
 model_snapshots/
 schema_cache/
+compat_check.json
+compat_check.tmp
 .pbi-bridge.lock
 .bridge_backups/
 

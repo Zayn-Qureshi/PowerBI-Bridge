@@ -4,6 +4,8 @@ Flags:
   --selftest   load the Analysis Services libraries and list open Power BI reports, then exit
   --register   add this program to Claude Desktop's MCP config, then exit
   --doctor     check this PC (Power BI Desktop, .NET, libraries, language, display, tools) and print fixes
+  --compat-check  open a sample report (never yours) and check every part of the bridge works with the
+                  installed Power BI Desktop; the result is recorded for doctor/status (about 3 minutes)
   --install [apps]    add PowerBI-Bridge to other AI apps (codex, antigravity, cursor, vscode, windsurf, gemini,
                       claude-code, claude-desktop); without a list: every app found on this PC
   --uninstall [apps]  remove it again
@@ -54,6 +56,16 @@ def doctor() -> int:
     return 1 if rep["overall"] == d.FAIL else 0
 
 
+def compat_check() -> int:
+    from pbi_bridge import compat
+    try:
+        rec = compat.run_check()
+    except Exception as e:
+        print(f"Compatibility check could not run: {e}")
+        return 2
+    return 0 if rec["passed"] else 1
+
+
 def register() -> int:
     from pbi_bridge.register import register as reg
     return reg(Path(sys.executable) if getattr(sys, "frozen", False) else None)
@@ -93,6 +105,8 @@ if __name__ == "__main__":
         sys.exit(selftest())
     if "--doctor" in sys.argv:
         sys.exit(doctor())
+    if "--compat-check" in sys.argv:
+        sys.exit(compat_check())
     if "--register" in sys.argv:
         sys.exit(register())
     if "--panel" in sys.argv or ("--serve" not in sys.argv and sys.stdin is not None and sys.stdin.isatty()):

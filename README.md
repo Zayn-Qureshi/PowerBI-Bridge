@@ -191,6 +191,15 @@ A wrong or missing argument returns `[BAD_ARGUMENTS]` with what that action take
   reports, backups, doctor. Installs like an app (shortcuts, Settings > Apps uninstall).
 - `doctor` / `--doctor`: Power BI Desktop (Store or MSI) and whether it can reload without reopening, .NET, libraries,
   language, display scaling, project folder, AI apps. Errors start with a code and say the next step.
+- `--compat-check`: opens a bundled sample report (a temp copy, never one of yours) and checks every part of the
+  bridge against the installed Power BI Desktop: model engine, DAX, live measure undo, report edits with reload,
+  validation, screen numbers, screenshots, page switching behind your windows, hover, clicks and slicers (about
+  2 minutes, pass/fail with timings). `doctor` and `status` warn when Desktop is newer than the version the
+  bridge was tested with (or checked with on this PC), and when a project uses newer report file formats.
+- No call can freeze the bridge: each runs with a time limit. If Desktop stops answering, the call returns
+  `[DESKTOP_UNRESPONSIVE]` naming the step it stopped at; until that call ends, calls that could race it get
+  `[DESKTOP_BUSY]`, while model queries and changes, `status`, `doctor` and closing Desktop keep working.
+  Slow DAX queries are cancelled by the engine (`[QUERY_TIMEOUT]`).
 - `.pbix` reports get a two-step guide to save them as `.pbip`.
 - Dialog and ribbon buttons are also matched in German, French, Spanish, Italian, Portuguese and Dutch.
 - Exe: `--version`, `--help`, Windows file properties; the build smoke-tests the exe and writes `SHA256SUMS.txt`.
@@ -199,8 +208,8 @@ A wrong or missing argument returns `[BAD_ARGUMENTS]` with what that action take
 
 | Risk | How it is handled |
 |---|---|
-| A monthly Desktop update renames UI parts (`visualContainerHost`, `reportView.html`) or ribbon labels | `doctor` reports it and says model, DAX and .pbip tools still work; the selectors live in `desktop.py` |
-| PBIR schema version change | `validate_report(check_schemas=True)`; schema versions are read from the project |
+| A monthly Desktop update renames UI parts (`visualContainerHost`, `reportView.html`) or ribbon labels | `doctor`/`status` warn on an untested Desktop version; `--compat-check` shows which part broke; time limits stop hangs; model, DAX and .pbip tools do not depend on the screen |
+| PBIR schema version change | `doctor` names file formats newer than the tested ones; `validate_report(check_schemas=True)`; schema versions are read from the project |
 | Desktop in another language | Translated labels and AutomationId matching; refresh falls back to the engine |
 | OneDrive or antivirus locks a file during a write | Retries with backoff, then `FILE_LOCKED` |
 | Very long or non-English folder names | Long-path prefix on file reads and writes |

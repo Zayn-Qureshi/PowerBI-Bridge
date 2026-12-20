@@ -7,6 +7,17 @@ import re
 
 # (code, pattern in the error text, next step)
 RULES: list[tuple[str, str, str]] = [
+    ("QUERY_TIMEOUT", r"(?i)(xml for analysis request timed out|operation (has been|was) cancel+ed.*time|"
+                      r"timeout expired|query timed out)",
+     "The query ran longer than the engine allows (tom.QUERY_TIMEOUT seconds). Make it smaller: fewer columns, a "
+     "filter, TOPN, or profile the slow measure with dax(action='profile')."),
+    ("DESKTOP_UNRESPONSIVE", r"DESKTOP_UNRESPONSIVE",
+     "Look at Power BI Desktop: a dialog may be waiting (doctor(windows=True) lists them), or it is still busy. "
+     "Then retry; status() says when the given-up call has ended."),
+    ("DESKTOP_BUSY", r"DESKTOP_BUSY",
+     "Wait a little and call status(): it shows whether the earlier call has ended. If Desktop is stuck on a "
+     "dialog, answer it in Desktop. If Desktop is hung, ask the user before desktop(action='close', save=False, "
+     "force=True): it ends Desktop and loses its unsaved changes."),
     ("NOT_CONNECTED", r"NOT_CONNECTED|no longer open on port", "Call status() (or connect(report=...)) to connect again."),
     ("NEEDS_REFRESH", r"does not hold any data because it needs to be recalculated or refreshed",
      "Load the data: desktop(action='refresh'), then run the query again."),
@@ -59,17 +70,21 @@ def explain(e: BaseException) -> str:
 
 
 def wrap_tools(mcp, on_error=None, on_start=None, on_end=None) -> int:
-    """Wrap every registered tool so failures come back as explained errors. on_start runs before every call,
-    on_error (with the exception) after a failed one, before the error is explained."""
+    """Make every registered tool async and run it on the lane (lane.py) with a deadline, so the server keeps
+    answering while Power BI Desktop is slow or stuck, and make failures come back as explained errors.
+    on_start runs before every call, on_error (with the exception) after a failed one, before the error is
+    explained, on_end after every call. They run on the lane thread with the call, so a call given up after its
+    deadline still cleans up after itself whenever it really ends. Calls that run beside the lane (status, doctor,
+    model work while a call is stuck) skip them: that state belongs to the call on the lane."""
+    from . import lane
     n = 0
     for tool in mcp._tool_manager.list_tools():
         fn = tool.fn
         if getattr(fn, "_explained", False) or inspect.iscoroutinefunction(fn):
             continue
 
-        def make(f):
-            @functools.wraps(f)
-            def wrapped(*a, **k):
+        def make(f, tool_name):
+            def body(a, k):
                 if on_start:
                     on_start()
                 try:
@@ -81,17 +96,31 @@ def wrap_tools(mcp, on_error=None, on_start=None, on_end=None) -> int:
                             note = on_error(e)
                         except Exception as cleanup:   # never hide the real error behind a cleanup failure
                             note = f"(Cleanup after the error also failed: {str(cleanup)[:200]})"
-                    msg = explain(e)
-                    raise RuntimeError(msg + (f"\n{note}" if note else "")) from e
+                    raise RuntimeError(explain(e) + (f"\n{note}" if note else "")) from e
                 finally:
                     if on_end:
                         try:
                             on_end()
                         except Exception:
                             pass
+
+            def beside_body(a, k):
+                try:
+                    return f(*a, **k)
+                except Exception as e:   # on_error is not run: it would undo the lane call's edit
+                    raise RuntimeError(explain(e)) from e
+
+            @functools.wraps(f)
+            async def wrapped(*a, **k):
+                try:
+                    return await lane.run_async(lambda: body(a, k), tool_name, k,
+                                                beside_fn=lambda: beside_body(a, k))
+                except (lane.LaneBusy, lane.LaneTimeout) as e:
+                    raise RuntimeError(explain(e)) from e
             wrapped._explained = True
             return wrapped
 
-        tool.fn = make(fn)
+        tool.fn = make(fn, tool.name)
+        tool.is_async = True
         n += 1
     return n

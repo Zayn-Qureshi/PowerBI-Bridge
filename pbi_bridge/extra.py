@@ -502,17 +502,61 @@ def click_slicer(page: str, visual: str, item: str, multi_select: bool = False):
     header = _slicer_header_names(p, page, visual) | {hit.get("label") or ""}
     was = desktop.cursor_pos()
     try:
-        if not desktop.click_text_in(hit["element"], item, ctrl=multi_select, exclude=header):
-            low = {h.strip().lower() for h in header}
-            names = sorted({n for e in hit["element"].descendants()
-                            for n in [(e.element_info.name or "").strip()] if n and n.lower() not in low
-                            and " . " not in n})
-            raise RuntimeError(f"No item {item!r} in that slicer. Items seen: {names[:40]}")
+        dropdown = _slicer_is_dropdown(p, page, visual, hit["element"]) and cv.get("rv") is not None
+        # a dropdown's closed box shows the current choice ('All'): never click that text, use its list
+        if dropdown or not desktop.click_text_in(hit["element"], item, ctrl=multi_select, exclude=header):
+            names = None
+            if dropdown:
+                # a dropdown: open it, click the item in its popup list, close it again
+                items = desktop.open_dropdown_items(cv["rv"], hit["element"])
+                ok = desktop.click_item(items, item, ctrl=multi_select)
+                names = sorted({(e.element_info.name or "").strip() for e in items} - {""})
+                time.sleep(0.4)
+                still_open = desktop._walk(cv["rv"], lambda e: desktop._cls(e) == "slicerItemContainer",
+                                           max_depth=24)
+                if still_open:
+                    _close_dropdown(hit["element"])
+                if ok:
+                    names = None
+                elif not items:
+                    raise RuntimeError("That dropdown slicer did not open its list.")
+            else:
+                low = {h.strip().lower() for h in header}
+                names = sorted({n for e in hit["element"].descendants()
+                                for n in [(e.element_info.name or "").strip()] if n and n.lower() not in low
+                                and " . " not in n and n != desktop.DROPDOWN_CHEVRON})
+            if names is not None:
+                raise RuntimeError(f"No item {item!r} in that slicer. Items seen: {names[:40]}")
         desktop.park_cursor(cv["inst"]["hwnd"])
         png, _ = desktop.screenshot_canvas(cv, 1600, timeout=10)
     finally:
         desktop.put_cursor(was)
     return [f"clicked {item!r}", Image(data=png, format="png")]
+
+
+def _slicer_is_dropdown(p: rpt.ReportProject, page: str, visual: str, element) -> bool:
+    try:
+        d = read_json(p._visual_path(p.resolve_page(page), visual))
+        for o in d.get("visual", {}).get("objects", {}).get("data", []):
+            mode = o.get("properties", {}).get("mode", {}).get("expr", {}).get("Literal", {}).get("Value", "")
+            if "dropdown" in str(mode).lower():
+                return True
+    except Exception:
+        pass
+    try:
+        return any((e.element_info.name or "") == desktop.DROPDOWN_CHEVRON for e in element.descendants())
+    except Exception:
+        return False
+
+
+def _close_dropdown(element) -> None:
+    """Click the dropdown's box again: it closes the list (Escape would also clear keyboard focus state)."""
+    arrow = [e for e in element.descendants() if (e.element_info.name or "") == desktop.DROPDOWN_CHEVRON]
+    r = (arrow[0] if arrow else element).rectangle()
+    if arrow:
+        desktop.click_at((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+    else:
+        desktop.click_at((r.left + r.right) // 2, r.bottom - max(12, r.height() // 4))
 
 
 def _slicer_header_names(p: rpt.ReportProject, page: str, visual: str) -> set[str]:

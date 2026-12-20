@@ -537,6 +537,159 @@ def t_fixes(tmp: Path, copy: Path):
     return "colour, background, backups, pages, visuals, placement, filters, renames, text fit, batches, errors"
 
 
+@test("no hangs: server answers during a slow call, stuck call given up, model calls still work, clean-up runs")
+def t_lane(tmp: Path, copy: Path):
+    import asyncio
+    import threading
+    from mcp.server.fastmcp import FastMCP
+    from pbi_bridge import errors, lane
+    release = threading.Event()
+    started, ended = [], []
+    m = FastMCP("lane-test")
+
+    @m.tool()
+    def slow(action: str = "") -> str:
+        release.wait(60)
+        return "slow done"
+
+    @m.tool()
+    def quick() -> str:
+        return "quick done"
+
+    @m.tool()
+    def status() -> str:
+        return "status answers"
+
+    @m.tool()
+    def run_dax_query(query: str = "") -> str:
+        return "model answers"
+    errors.wrap_tools(m, on_start=lambda: started.append(1), on_end=lambda: ended.append(1))
+    old = dict(lane.DEADLINES)
+    lane.DEADLINES.update({"slow": 6, "quick": 10})
+
+    def text(r):
+        blocks = r[0] if isinstance(r, tuple) else r
+        return " ".join(getattr(b, "text", "") for b in blocks)
+
+    async def scenario():
+        t0 = time.time()
+        slow_call = asyncio.ensure_future(m.call_tool("slow", {"action": "x"}))
+        await asyncio.sleep(0.3)
+        assert "status answers" in text(await m.call_tool("status", {})), "status did not answer"
+        model = asyncio.ensure_future(m.call_tool("run_dax_query", {"query": "q"}))   # waits its turn...
+        queued = asyncio.ensure_future(m.call_tool("quick", {}))
+        during = time.time() - t0
+        try:
+            await slow_call
+            raise AssertionError("the stuck call was not given up")
+        except Exception as e:
+            assert "[DESKTOP_UNRESPONSIVE]" in str(e) and "slow(x)" in str(e), str(e)
+        gave_up = time.time() - t0
+        try:
+            await queued
+            raise AssertionError("a call queued behind the stuck one ran")
+        except Exception as e:
+            assert "[DESKTOP_BUSY]" in str(e), str(e)
+        assert "model answers" in text(await model), "queued model call refused"   # ...then runs beside it
+        return during, gave_up
+
+    try:
+        during, gave_up = asyncio.run(scenario())
+        assert during < 2, f"the server was blocked for {during:.1f} s by a slow call"
+        assert 5.5 < gave_up < 9, gave_up
+        assert ended == [], "clean-up ran while the stuck call may still be working"
+
+        def call(name, args=None):
+            return text(asyncio.run(m.call_tool(name, args or {})))
+        try:
+            call("quick")
+            raise AssertionError("a new call ran while the stuck one was still working")
+        except Exception as e:
+            assert "[DESKTOP_BUSY]" in str(e) and "still work" in str(e), str(e)
+        assert "model answers" in call("run_dax_query", {"query": "q"}), "model calls refused while stuck"
+        assert "status answers" in call("status")
+        assert started == [1] and ended == [], (started, ended)   # only the slow call ran hooks; beside calls none
+        release.set()
+        for _ in range(50):
+            if lane.stuck() is None:
+                break
+            time.sleep(0.1)
+        assert lane.stuck() is None and ended == [1], ended            # its own clean-up ran when it ended
+        assert "quick done" in call("quick") and ended == [1, 1]
+        # deadline counts from the start of the call, not while it waits its turn
+        lane.DEADLINES["quick"] = 5
+        release.clear()
+
+        async def in_line():
+            a = asyncio.ensure_future(m.call_tool("slow", {"action": "y"}))
+            await asyncio.sleep(0.2)
+            b = asyncio.ensure_future(m.call_tool("quick", {}))
+            await asyncio.sleep(4.5)
+            release.set()
+            return text(await a), text(await b)
+        lane.DEADLINES["slow"] = 30
+        ra, rb = asyncio.run(in_line())
+        assert "slow done" in ra and "quick done" in rb, (ra, rb)
+        # the client cancels a hung call: the lane must still give it up at its deadline, and a call that was
+        # cancelled while waiting its turn must never run
+        release.clear()
+        lane.DEADLINES.update({"slow": 6, "quick": 10})
+        n_started = len(started)
+
+        async def cancelled():
+            a = asyncio.ensure_future(m.call_tool("slow", {"action": "z"}))
+            await asyncio.sleep(0.3)
+            b = asyncio.ensure_future(m.call_tool("quick", {}))   # waits its turn...
+            await asyncio.sleep(0.3)
+            b.cancel()                                             # ...and is cancelled before it starts
+            a.cancel()                                             # the client gives up on the hung call
+            for t in (a, b):
+                try:
+                    await t
+                except BaseException:
+                    pass
+            t0 = time.time()
+            try:
+                await m.call_tool("quick", {})
+                raise AssertionError("a call ran while the hung (cancelled) call was still running")
+            except Exception as e:
+                assert "[DESKTOP_BUSY]" in str(e), str(e)
+            return time.time() - t0
+        waited = asyncio.run(cancelled())
+        assert waited < 8, f"the next call waited {waited:.1f} s behind a cancelled hung call"
+        assert lane.stuck() is not None and len(started) == n_started + 1, (lane.stuck(), started)
+        release.set()
+        for _ in range(50):
+            if lane.stuck() is None:
+                break
+            time.sleep(0.1)
+        time.sleep(0.3)
+        assert lane.stuck() is None and len(started) == n_started + 1, "the cancelled queued call ran later"
+    finally:
+        release.set()
+        lane.DEADLINES.clear()
+        lane.DEADLINES.update(old)
+    from pbi_bridge import compat
+    assert lane.deadline_for("desktop", {"action": "refresh"}) is None
+    assert lane.deadline_for("screenshot", {"action": "gif", "seconds": 30}) == 210
+    assert lane.deadline_for("visual", {"action": "add"}) == 420
+    assert lane.allowed_while_stuck("table", {"action": "calculated"})
+    assert not lane.allowed_while_stuck("table", {"action": "import"})
+    assert not lane.allowed_while_stuck("visual", {"action": "add"})
+    # version awareness
+    assert compat.clean_version("2.156.951.0 (26.07)+c9381f8e") == "2.156.951.0"
+    assert compat.version_tuple("2.157.0.0") > compat.version_tuple("2.156.951.0")
+    assert compat.assess(compat.TESTED_DESKTOP, {})["status"] == "ok"
+    newer = compat.assess("9.0.0.0", {})
+    assert newer["status"] == "warn" and "--compat-check" in newer["message"], newer
+    assert compat.assess("9.0.0.0", {"desktop": "9.0.0.0", "passed": True})["status"] == "ok"
+    assert "FAILED" in compat.assess("9.0.0.0", {"desktop": "9.0.0.0", "passed": False})["message"]
+    assert compat.assess("1.0.0.0", {})["status"] == "ok"
+    assert (compat.sample_dir() / "Sample.pbip").is_file()
+    assert compat.newer_schemas(copy.parent / f"{copy.stem}.Report" / "definition") == []
+    return f"status answered in {during:.1f} s during a slow call; given up after {gave_up:.1f} s"
+
+
 @test("check for updates: version compare, newer / latest / offline (no network used)")
 def t_update(tmp: Path):
     from pbi_bridge import update as u
@@ -579,6 +732,7 @@ def main() -> int:
         t_io(tmp, copy)
         t_new(tmp, copy)
         t_fixes(tmp, copy)
+        t_lane(tmp, copy)
         t_update(tmp)
         if "--live" in sys.argv:
             try:

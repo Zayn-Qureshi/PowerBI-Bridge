@@ -147,9 +147,21 @@ def _project_check(project) -> dict:
         notes.append("inside OneDrive (sync can lock files while they are saved)")
     if len(str(p.definition)) > 180:
         notes.append(f"long path ({len(str(p.definition))} chars)")
+    fixes = []
     if notes:
-        return _check("Project", WARN, f"{p.pbip}: " + "; ".join(notes),
-                      "Pause OneDrive sync while editing, or keep the project in a short local folder like C:\\PBI.")
+        fixes.append("Pause OneDrive sync while editing, or keep the project in a short local folder like C:\\PBI.")
+    try:
+        from . import compat
+        newer = compat.newer_schemas(p.definition)
+    except Exception:
+        newer = []
+    if newer:
+        notes.append("saved in report file formats newer than the bridge was tested with: " + ", ".join(newer))
+        fixes.append("Edits keep the settings they do not touch, but check the result with "
+                     "check_report(action='validate'), which tests the files against Microsoft's published schemas; "
+                     "and use Check for updates in the PowerBI-Bridge panel.")
+    if notes:
+        return _check("Project", WARN, f"{p.pbip}: " + "; ".join(notes), " ".join(fixes))
     return _check("Project", OK, f"{p.pbip} (PBIR format)")
 
 
@@ -163,6 +175,17 @@ def run(project=None, instances: Optional[list[dict]] = None, quick: bool = Fals
     else:
         checks.append(_check("Power BI Desktop", FAIL, "not found",
                              "Install Power BI Desktop (Microsoft Store or https://powerbi.microsoft.com/desktop)."))
+    if inst:
+        try:
+            from . import compat
+            c = compat.assess()
+            checks.append(_check("Tested with this Desktop version", OK if c["status"] == "ok" else WARN,
+                                 c["message"] if c["status"] == "ok" else
+                                 f"installed {c['installed']}, tested {c['tested']}"
+                                 + (f", checked on this PC {c['checkedHere']}" if c.get("checkedHere") else ""),
+                                 "" if c["status"] == "ok" else c["message"]))
+        except Exception as e:   # noqa: BLE001
+            checks.append(_check("Tested with this Desktop version", WARN, f"could not check: {e}"))
     rel = _reg(r"HKLM\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full", "Release")
     if isinstance(rel, int) and rel >= 461808:
         checks.append(_check(".NET Framework", OK, f"release {rel} (4.7.2 or later)"))

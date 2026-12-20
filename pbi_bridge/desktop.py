@@ -269,11 +269,11 @@ def bridge_call(pid: int, method: str, params: Optional[dict] = None, timeout: f
         return r.get("result") or {}
 
 
-def app_state(pid: int) -> Optional[dict]:
+def app_state(pid: int, timeout: float = 20) -> Optional[dict]:
     """{currentFilePath, hasUnsavedChanges} from the bridge, or None without one. hasUnsavedChanges misses
     changes made through the model engine (new measures etc.), so never treat False as 'nothing to lose'."""
     try:
-        return bridge_call(pid, "application.state.get/v1", timeout=20)
+        return bridge_call(pid, "application.state.get/v1", timeout=timeout)
     except DesktopError:
         return None
 
@@ -447,6 +447,7 @@ def _show_without_focus(hwnd: int) -> None:
 
 
 def _focus(hwnd: int) -> None:
+    _step("bringing Desktop to the front")
     user32.ShowWindow(hwnd, 9)   # SW_RESTORE
     # A restored window can sit half off-screen (e.g. after a monitor change); pull it back first.
     left, top, right, bottom = _work_area(hwnd)
@@ -501,6 +502,7 @@ def _launch(p: Path) -> None:
 
 def open_report(pbip: str, timeout: int = 300) -> dict:
     """Open a report in Desktop behind the user's windows and wait until its canvas shows visuals."""
+    _step("opening the report")
     _require_win()
     p = Path(pbip)
     if not p.is_file():
@@ -582,6 +584,7 @@ def save(report: Optional[str] = None, project_dir: Optional[str] = None, timeou
     """Save in Desktop and confirm it: the project files must get newer on disk. Presses the title-bar Save button
     (no keyboard, no focus); falls back to Ctrl+S with focus. Raises SAVE_FAILED when nothing was written and
     Desktop still reports unsaved changes."""
+    _step("saving in Desktop")
     _require_win()
     inst = find_instance(report)
     if not inst["hwnd"]:
@@ -640,6 +643,7 @@ def reload_files(report: Optional[str] = None, model: bool = False, wait_canvas:
     """Load the project's files again in the open Desktop, without closing it (Desktop Bridge).
     model=False reloads the report only and keeps unsaved model changes; model=True also re-applies the model
     definition from disk and DROPS unsaved model changes."""
+    _step("reloading the report files in Desktop")
     inst = find_instance(report)
     t = time.time()
     with keep_user_focus(inst["pid"], inst["hwnd"]):
@@ -700,6 +704,31 @@ def _pick_main(wins: list) -> Optional[tuple]:
     return max(wins, key=area)
 
 
+def _uia_windows(pid: int) -> list:
+    """UI Automation wrappers of the visible top-level windows of one process. The windows are listed with plain
+    Windows calls and only those are asked through UI Automation: Desktop(backend='uia').windows(process=pid)
+    asks about every window on the PC, and one unresponsive window anywhere (a closing Desktop, another app)
+    blocks it. Windows that are not answering ('hung') are skipped."""
+    from pywinauto import Desktop
+    hwnds: list[int] = []
+    if IS_WIN:
+        def cb(hwnd, _lp):
+            if user32.IsWindowVisible(hwnd):
+                p = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
+                if p.value == pid and not user32.IsHungAppWindow(hwnd):
+                    hwnds.append(int(hwnd))
+            return True
+        user32.EnumWindows(_EnumProc(cb), 0)
+    out = []
+    for h in hwnds:
+        try:
+            out.append(Desktop(backend="uia").window(handle=h).wrapper_object())
+        except Exception:
+            continue
+    return out
+
+
 def main_window(pid: int) -> Optional[int]:
     w = _pick_main(_windows({pid}))
     return w[0] if w else None
@@ -721,7 +750,7 @@ def _dismiss_dialogs(pid: int, prefer: tuple[str, ...], wait: float = 3.0) -> Op
     main = main_window(pid)
     while True:
         try:
-            for w in Desktop(backend="uia").windows(process=pid):
+            for w in _uia_windows(pid):
                 # in the main window only buttons inside a dialog (a nested Window) count: never the ribbon, title
                 # bar or report canvas
                 areas = [w] if w.handle != main else w.descendants(control_type="Window")
@@ -745,6 +774,7 @@ def _dismiss_dialogs(pid: int, prefer: tuple[str, ...], wait: float = 3.0) -> Op
 def close_report(report: Optional[str] = None, save_first: bool = True, timeout: int = 90, force: bool = False) -> dict:
     """Close Desktop. save_first saves and CONFIRMS the save before closing (a failed save stops the close, so
     nothing is lost). save_first=False refuses when Desktop reports unsaved changes, unless force=True."""
+    _step("closing Desktop")
     _require_win()
     import psutil
 
@@ -760,10 +790,18 @@ def close_report(report: Optional[str] = None, save_first: bool = True, timeout:
             raise DesktopError(f"UNSAVED_CHANGES: {inst['report']} has unsaved changes. Close with save=True (keeps them), "
                                "or force=True to throw them away.")
     prefer = ("Save",) if save_first else ("Don't save", "Don't Save")
+    if force and not save_first and user32.IsHungAppWindow(inst["hwnd"]):
+        # a hung Desktop answers no window message or UI call (they would hang too): end it now
+        try:
+            psutil.Process(inst["pid"]).kill()
+        except psutil.NoSuchProcess:
+            pass
+        return {"closed": inst["report"], "saved": False, "dialog": None, "forced": True,
+                "note": "Desktop was not responding, so it was ended (its unsaved changes are lost)."}
     with keep_user_focus(inst["pid"], inst["hwnd"]):
         user32.PostMessageW(inst["hwnd"], 0x0010, 0, 0)   # WM_CLOSE
         clicked = _dismiss_dialogs(inst["pid"], prefer=prefer, wait=6)
-        if psutil.pid_exists(inst["pid"]) and not clicked:
+        if psutil.pid_exists(inst["pid"]) and not clicked and not user32.IsHungAppWindow(inst["hwnd"]):
             # WM_CLOSE is sometimes ignored (e.g. after a save from the Quick Access bar): press the X button instead
             if _invoke_title_close(inst["hwnd"]):
                 clicked = _dismiss_dialogs(inst["pid"], prefer=prefer, wait=6)
@@ -802,7 +840,7 @@ def dismiss_popups(report: Optional[str] = None) -> list[str]:
 
     inst = find_instance(report)
     clicked = []
-    for w in Desktop(backend="uia").windows(process=inst["pid"]):
+    for w in _uia_windows(inst["pid"]):
         try:
             if w.handle == inst["hwnd"]:
                 continue
@@ -830,7 +868,7 @@ def list_windows(report: Optional[str] = None) -> list[dict]:
 
     inst = find_instance(report)
     out = []
-    for w in Desktop(backend="uia").windows(process=inst["pid"]):
+    for w in _uia_windows(inst["pid"]):
         try:
             main = w.handle == inst["hwnd"]
             item = {"title": w.window_text(), "main": main, "visible": bool(user32.IsWindowVisible(w.handle))}
@@ -873,6 +911,17 @@ def cleanup_instances(close_untitled: bool = True) -> dict:
 
 
 # ---------------------------------------------------------------- report canvas (screen coordinates)
+
+def _step(name: str) -> None:
+    from . import lane
+    lane.step(name)
+
+
+def _drop_ui_caches() -> None:
+    """UI elements found by a call that was given up belong to that call's thread: never reuse them."""
+    _RV_CACHE.clear()
+    _TAB_CACHE.clear()
+
 
 _RV_CACHE: dict = {}   # Desktop window handle -> its report view pane (found once: the full search is slow)
 
@@ -946,6 +995,7 @@ def _report_panes(win, max_depth: int = 12) -> list:
 def _report_view(win, tries: int = 6):
     """The WebView2 pane hosting the report canvas. UIA can return a partial tree right after the window
     is focused or a page changes, so retry briefly."""
+    _step("finding the report canvas (accessibility tree)")
     hwnd = win.handle
     cached = _RV_CACHE.get(hwnd)
     if cached is not None and _has_canvas(cached):
@@ -975,6 +1025,7 @@ def canvas(report: Optional[str] = None, focus: bool = False, rect_only_key: Opt
     rect_only_key (the page id): the caller needs only the canvas rectangle; when it was seen before for this
     window, size and page, no accessibility call is made (those can take minutes while visuals animate after a
     cross-filter); 'visuals' then holds rectangles and labels but no elements."""
+    _step("reading the page canvas")
     _require_win()
     from pywinauto import Desktop
 
@@ -1045,6 +1096,7 @@ _TAB_CACHE: dict = {}   # (Desktop window, page name) -> its page tab element
 def goto_page(report: Optional[str], display_name: str, unfocus: bool = False) -> bool:
     """Click the page tab with this name in Report view. unfocus: then move keyboard focus to the canvas (only
     when Desktop is about to come to the front anyway, for a real click or hover: focusing can activate it)."""
+    _step("switching page")
     _require_win()
     from pywinauto import Desktop
 
@@ -1303,6 +1355,7 @@ def record_gif(bbox, hwnd: int, path: Path, seconds: float = 4.0, fps: int = 8, 
 
 
 def click_at(x: int, y: int, double: bool = False, right: bool = False) -> None:
+    _step("clicking in the report")
     from pywinauto import mouse
     if right:
         mouse.right_click(coords=(x, y))
@@ -1336,6 +1389,7 @@ def park_cursor(hwnd: int) -> None:
 
 
 def hover_at(x: int, y: int, seconds: float = 1.2) -> None:
+    _step("hovering in the report")
     from pywinauto import mouse
     mouse.move(coords=(x - 3, y - 3))
     mouse.move(coords=(x, y))
@@ -1345,6 +1399,7 @@ def hover_at(x: int, y: int, seconds: float = 1.2) -> None:
 def click_text_in(element, text: str, ctrl: bool = False, exclude: Optional[set] = None) -> bool:
     """Click the descendant of a visual container whose accessible name is text (slicer items, buttons).
     exclude: names that are not items (a slicer's header), never clicked."""
+    _step("clicking a slicer item")
     from pywinauto import keyboard
     want = text.strip().lower()
     if want in {x.strip().lower() for x in (exclude or ())}:
@@ -1356,6 +1411,47 @@ def click_text_in(element, text: str, ctrl: bool = False, exclude: Optional[set]
         return False
     target = min(cands, key=lambda e: e.rectangle().width() * e.rectangle().height())
     r = target.rectangle()
+    if ctrl:
+        keyboard.send_keys("{VK_CONTROL down}")
+    try:
+        click_at((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+    finally:
+        if ctrl:
+            keyboard.send_keys("{VK_CONTROL up}")
+    return True
+
+
+DROPDOWN_CHEVRON = "\ue118"   # the icon-font arrow of a dropdown slicer's box
+
+
+def open_dropdown_items(rv, slicer_element, timeout: float = 3.0) -> list:
+    """Open a dropdown slicer (click its box) and return its items. Desktop draws the open list in a popup at
+    the top of the report page, outside the slicer's own box."""
+    _step("opening a dropdown slicer")
+    arrow = [e for e in slicer_element.descendants() if (e.element_info.name or "") == DROPDOWN_CHEVRON]
+    if arrow:
+        r = arrow[0].rectangle()
+        click_at((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+    else:   # the box fills the lower part of the slicer, under its header
+        r = slicer_element.rectangle()
+        click_at((r.left + r.right) // 2, r.bottom - max(12, r.height() // 4))
+    deadline = time.time() + timeout
+    while True:
+        items = _walk(rv, lambda e: _cls(e) == "slicerItemContainer", max_depth=24)
+        if items or time.time() >= deadline:
+            return items
+        time.sleep(0.3)
+
+
+def click_item(items: list, text: str, ctrl: bool = False) -> bool:
+    """Click the item whose name is text (exact, else starts with)."""
+    from pywinauto import keyboard
+    want = text.strip().lower()
+    hit = [e for e in items if (e.element_info.name or "").strip().lower() == want] or \
+          [e for e in items if (e.element_info.name or "").strip().lower().startswith(want)]
+    if not hit:
+        return False
+    r = hit[0].rectangle()
     if ctrl:
         keyboard.send_keys("{VK_CONTROL down}")
     try:
@@ -1416,3 +1512,11 @@ def screenshot(report: Optional[str] = None, max_width: int = 1600) -> bytes:
     buf = io.BytesIO()
     img.save(buf, format="PNG", optimize=True)
     return buf.getvalue()
+
+
+def _register_abandon_hook() -> None:
+    from . import lane
+    lane.on_abandon(_drop_ui_caches)
+
+
+_register_abandon_hook()
