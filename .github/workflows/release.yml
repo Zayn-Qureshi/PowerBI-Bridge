@@ -16,6 +16,8 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # all tags, for the changelog link
 
       - uses: actions/setup-python@v5
         with:
@@ -57,4 +59,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
-        run: gh release create "$GITHUB_REF_NAME" dist/*.mcpb dist/*.zip dist/SHA256SUMS.txt --title "PowerBI-Bridge $GITHUB_REF_NAME" --generate-notes
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "::notice::Release $GITHUB_REF_NAME already exists (published by hand); its files are left as they are."
+            exit 0
+          fi
+          # Release notes: the README's "New in <version>" section, then the changelog link
+          version="${GITHUB_REF_NAME#v}"
+          tr -d '\r' < README.md | awk -v h="## New in $version" '$0==h {on=1; next} on && /^## / {exit} on' > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then echo "No '## New in $version' section in README.md"; exit 1; fi
+          prev=$(git tag --sort=-v:refname | grep -v "^$GITHUB_REF_NAME$" | head -1)
+          if [ -n "$prev" ]; then
+            printf '\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n' "$GITHUB_REPOSITORY" "$prev" "$GITHUB_REF_NAME" >> notes.md
+          fi
+          gh release create "$GITHUB_REF_NAME" dist/*.mcpb dist/*.zip dist/SHA256SUMS.txt --title "PowerBI-Bridge $GITHUB_REF_NAME" --notes-file notes.md --latest

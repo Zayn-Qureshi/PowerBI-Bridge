@@ -744,7 +744,6 @@ def _press(button) -> None:
 
 def _dismiss_dialogs(pid: int, prefer: tuple[str, ...], wait: float = 3.0) -> Optional[str]:
     """Press the first matching button in any Power BI dialog (e.g. 'Save', "Don't save")."""
-    from pywinauto import Desktop
 
     deadline = time.time() + wait
     main = main_window(pid)
@@ -836,7 +835,6 @@ def dismiss_popups(report: Optional[str] = None) -> list[str]:
     """Close sign-in / what's-new / Copilot prompts: any extra window of the process with a harmless button.
     Never touches a window that offers Save / Don't save."""
     _require_win()
-    from pywinauto import Desktop
 
     inst = find_instance(report)
     clicked = []
@@ -864,7 +862,6 @@ def list_windows(report: Optional[str] = None) -> list[dict]:
     """Every window of the Power BI Desktop process with its title, buttons and the first lines of text.
     Shows dialogs hidden behind the main window (sign-in, privacy levels, file recovery, errors)."""
     _require_win()
-    from pywinauto import Desktop
 
     inst = find_instance(report)
     out = []
