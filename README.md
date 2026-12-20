@@ -116,7 +116,7 @@ Windows SmartScreen or antivirus may warn about the unsigned exe on first start;
 | `pbi_bridge/errors.py` | Turns errors into `[CODE] message` + next step |
 | `pbi_bridge/tom.py` | Live model: connection, model edits, TMSL (`"database": "current"` allowed), refresh, cache clearing |
 | `pbi_bridge/report.py` | PBIR report files: pages, visuals, filters, backups, validation |
-| `pbi_bridge/desktop.py` | Desktop window: find/open/save/close, popups, canvas location, window capture (PrintWindow), clicks |
+| `pbi_bridge/desktop.py` | Desktop window: find/open/save/close, popups, canvas location, Desktop Bridge (reload, snapshots), window capture (PrintWindow), clicks |
 
 ## New in 1.2.0
 
@@ -198,8 +198,10 @@ A wrong or missing argument returns `[BAD_ARGUMENTS]` with what that action take
 - `check_report(action='data')`: runs every visual's query with its filters and saved slicer selections; explains empty
   visuals (no rows in the model, filters remove everything and which, blank measure); with the report open, compares
   what Desktop shows (errors, (Blank) cards, table/matrix/card values and totals) with the model.
-- Screenshots render the Power BI window itself (other apps never appear) and wait for each visual to settle; a visual
-  that never stops moving is named. Also GIF recording, hover, click and slicer clicks.
+- Page and visual screenshots are rendered by Power BI Desktop itself through its Desktop Bridge (no window capture,
+  so other apps, the filter pane and page tabs never appear), and wait for each visual to settle; a visual that never
+  stops moving is named. A minimized Desktop, or one without the bridge, is captured from its window instead.
+  Also GIF recording, hover, click and slicer clicks.
 - `check_report` review: layout, text contrast (WCAG AA), font and colour consistency, grid alignment, saved slicer
   selections. `auto_layout` templates on an 8 px grid; mobile layout.
 

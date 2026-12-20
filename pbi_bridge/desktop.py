@@ -269,6 +269,60 @@ def bridge_call(pid: int, method: str, params: Optional[dict] = None, timeout: f
         return r.get("result") or {}
 
 
+def snapshot(pid: int, page_id: str, region: Optional[tuple[float, float, float, float]] = None, scale: float = 1.0,
+             timeout: float = 8.0):
+    """A page (or a region of it, in page units) rendered by Desktop itself through the bridge: no window capture,
+    so it works with Desktop behind other windows and never includes the filter pane or page tabs. Raises
+    DesktopError without a bridge, when minimized (Desktop then stops rendering) or on any bridge error."""
+    import base64
+
+    from PIL import Image as PILImage
+    hwnd = main_window(pid)
+    if hwnd and user32.IsIconic(hwnd):
+        raise DesktopError("Desktop is minimized, so it does not render the page.")
+    args: dict = {"pageId": page_id, "scale": max(1.0, min(3.0, float(scale)))}
+    if region:
+        args["region"] = dict(zip(("x", "y", "width", "height"), (float(v) for v in region)))
+    try:
+        r = bridge_call(pid, "report.snapshot.capture/v2", {"args": args}, timeout=timeout)
+    except BridgeUnavailable as e:
+        raise DesktopError(str(e)) from e
+    data = r.get("payload")
+    if not data:
+        raise DesktopError("Desktop returned no snapshot image.")
+    return PILImage.open(io.BytesIO(base64.b64decode(data.split(",")[-1]))).convert("RGB")
+
+
+def snapshot_source(pid: int, page_id: str, region: tuple[float, float, float, float], width: int):
+    """A frame source (no-argument function) for snapshots of region, about `width` pixels wide: Desktop's own
+    snapshot size depends on its zoom, so the first frame is measured and the scale set from it (1 to 3)."""
+    first = snapshot(pid, page_id, region, 1.0)
+    scale = max(1.0, min(3.0, width / max(1, first.width)))
+    state = {"first": first if scale == 1.0 else None}
+
+    def grab():
+        if state["first"] is not None:
+            img, state["first"] = state["first"], None
+            return img
+        return snapshot(pid, page_id, region, scale)
+    return grab
+
+
+def shown_page(report: Optional[str] = None) -> Optional[str]:
+    """Display name of the page Desktop shows, when a page tab seen earlier tells it cheaply (no tree walk); else
+    None."""
+    inst = find_instance(report)
+    for (hwnd, name), tab in list(_TAB_CACHE.items()):
+        if hwnd != inst["hwnd"]:
+            continue
+        try:
+            if _is_selected_tab(tab):
+                return tab.element_info.name
+        except Exception:
+            _TAB_CACHE.pop((hwnd, name), None)
+    return None
+
+
 def app_state(pid: int, timeout: float = 20) -> Optional[dict]:
     """{currentFilePath, hasUnsavedChanges} from the bridge, or None without one. hasUnsavedChanges misses
     changes made through the model engine (new measures etc.), so never treat False as 'nothing to lose'."""
@@ -647,7 +701,7 @@ def reload_files(report: Optional[str] = None, model: bool = False, wait_canvas:
     inst = find_instance(report)
     t = time.time()
     with keep_user_focus(inst["pid"], inst["hwnd"]):
-        bridge_call(inst["pid"], "file.reload/v1", {"reloadModelDefinition": bool(model)}, timeout=180)
+        bridge_call(inst["pid"], "file.reload/v1", {"args": {"reloadModelDefinition": bool(model)}}, timeout=180)
         app_state(inst["pid"])   # returns once Desktop accepts operations again
         end = time.time() + wait_canvas
         ready = False
@@ -1265,16 +1319,22 @@ def _png(img, max_width: int) -> bytes:
 
 def wait_stable(bbox, hwnd: int, timeout: float = 8.0, interval: float = 0.4):
     """Grab until two frames in a row are (nearly) identical, so animations and loading spinners have settled."""
+    return stable_frames(lambda: _grab(bbox, hwnd), timeout, interval)
+
+
+def stable_frames(grab, timeout: float = 8.0, interval: float = 0.4, first=None):
+    """Frames from grab() until two in a row are (nearly) identical. Returns (last frame, settled)."""
     from PIL import ImageChops
 
-    prev = _grab(bbox, hwnd)
+    prev = first if first is not None else grab()
     deadline = time.time() + timeout
     while time.time() < deadline:
         time.sleep(interval)
-        cur = _grab(bbox, hwnd)
-        diff = ImageChops.difference(prev.convert("L").resize((240, 135)), cur.convert("L").resize((240, 135)))
-        if sum(1 for px in diff.getdata() if px > 12) < 8:
-            return cur, True
+        cur = grab()
+        if cur.size == prev.size:
+            diff = ImageChops.difference(prev.convert("L").resize((240, 135)), cur.convert("L").resize((240, 135)))
+            if sum(1 for px in diff.getdata() if px > 12) < 8:
+                return cur, True
         prev = cur
     return prev, False
 
@@ -1290,28 +1350,36 @@ _RESTLESS: dict[int, set[str]] = {}
 
 
 def wait_settled(bbox, hwnd: int, containers: list[dict], timeout: float = 10.0, interval: float = 0.25,
-                 grace: float = 2.5):
+                 grace: float = 2.5, grab=None):
     """Wait per visual: each container is watched on its own and counts as settled after two quiet frames in a row.
     Returns as soon as all have settled. A visual that keeps moving while everything else has settled is not waited
     for longer than `grace`: it is reported in stillMoving (an endless animation is a finding, not a reason to stall).
-    Returns (image of bbox, {'settled', 'seconds', 'stillMoving': [labels]})."""
+    Returns (image of bbox, {'settled', 'seconds', 'stillMoving': [labels]}).
+    grab: frames of bbox from another source (Desktop's snapshots), at any scale; default a window capture."""
     t0 = time.time()
+    own_grab = grab is None
+    grab = grab or (lambda: _grab(bbox, hwnd))
+    prev = grab()
+    k = prev.width / max(1, bbox[2] - bbox[0])   # image pixels per screen pixel
     regions = []
     for c in containers:
         l, t, r, b = c["rect"]
         x0, y0, x1, y1 = max(l, bbox[0]), max(t, bbox[1]), min(r, bbox[2]), min(b, bbox[3])
         if x1 - x0 > 8 and y1 - y0 > 8:
             regions.append({"label": (c.get("label") or "").split(" . ")[0][:60] or "(untitled visual)",
-                            "box": (x0 - bbox[0], y0 - bbox[1], x1 - bbox[0], y1 - bbox[1])})
+                            "box": tuple(int(v * k) for v in (x0 - bbox[0], y0 - bbox[1], x1 - bbox[0],
+                                                               y1 - bbox[1]))})
     if not regions:
-        img, ok = wait_stable(bbox, hwnd, timeout)
+        img, ok = stable_frames(grab, timeout, first=prev)
         return img, {"settled": ok, "seconds": round(time.time() - t0, 1), "stillMoving": []}
 
     def small(img, box):
         w, h = box[2] - box[0], box[3] - box[1]
         return img.crop(box).convert("L").resize((max(8, min(120, w // 4)), max(8, min(80, h // 4))))
 
-    restless = _RESTLESS.setdefault(hwnd, set())
+    # each frame source keeps its own list: a window behind others repaints idle animations less often than
+    # Desktop's own snapshots, so what one source saw moving must not clear what the other saw
+    restless = _RESTLESS.setdefault(hwnd if own_grab else -hwnd, set())
     known = {i for i, rg in enumerate(regions) if rg["label"] in restless}
 
     def finish(img, moving_idx: list[int], settled: bool):
@@ -1323,13 +1391,12 @@ def wait_settled(bbox, hwnd: int, containers: list[dict], timeout: float = 10.0,
         labels = [regions[i]["label"] for i in moving_idx]
         return img, {"settled": settled, "seconds": round(time.time() - t0, 1), "stillMoving": labels}
 
-    prev = _grab(bbox, hwnd)
     quiet = {i: 0 for i in range(len(regions))}
     settled_at: dict[int, float] = {}
     deadline = t0 + timeout
     while time.time() < deadline:
         time.sleep(interval)
-        cur = _grab(bbox, hwnd)
+        cur = grab()
         if cur.size != prev.size:
             prev = cur
             continue

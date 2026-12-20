@@ -728,6 +728,47 @@ def t_lane(tmp: Path, copy: Path):
     return f"status answered in {during:.1f} s during a slow call; given up after {gave_up:.1f} s"
 
 
+@test("screenshots from Desktop's own snapshots: settle per visual at any scale, sizing, fallback")
+def t_snapshot(tmp: Path):
+    from PIL import Image as PILImage, ImageDraw
+    from pbi_bridge import desktop
+
+    # a page 1280x720 rendered at 2x: visual A settles after 3 frames, visual B moves forever
+    n = {"i": 0}
+
+    def frame():
+        n["i"] += 1
+        img = PILImage.new("RGB", (2560, 1440), "white")
+        d = ImageDraw.Draw(img)
+        d.rectangle((0, 0, 2 * min(n["i"], 3) * 100, 200), fill="blue")            # A: 0..600 x 0..100 (page units)
+        d.rectangle((1400, 800 + (n["i"] % 2) * 200, 1600, 1000 + (n["i"] % 2) * 200), fill="red")  # B moves
+        return img
+    boxes = [{"rect": (0, 0, 600, 100), "label": "A"}, {"rect": (640, 360, 1000, 700), "label": "B"}]
+    img, st = desktop.wait_settled((0, 0, 1280, 720), -12345, boxes, timeout=6, interval=0.01, grace=0.3,
+                                   grab=frame)
+    assert img.size == (2560, 1440) and st["stillMoving"] == ["B"] and not st["settled"], st
+
+    # sizing: Desktop's first frame is measured, then the scale is set (1 to 3) for about the wanted width
+    calls = []
+    keep = desktop.snapshot
+    try:
+        desktop.snapshot = lambda pid, page, region, scale: (calls.append(scale),
+                                                             PILImage.new("RGB", (int(400 * scale), 200)))[1]
+        grab = desktop.snapshot_source(1, "p", (0, 0, 1280, 720), 1000)
+        assert grab().width == 1000 and calls == [1.0, 2.5], calls          # the measuring frame is not reused
+        grab = desktop.snapshot_source(1, "p", (0, 0, 1280, 720), 300)
+        assert grab().width == 400 and calls[-1] == 1.0                    # never below 1: the first frame is used
+    finally:
+        desktop.snapshot = keep
+
+    # minimized or no bridge: snapshot refuses at once, so the tools fall back to a window capture
+    try:
+        desktop.snapshot(-1, "p")
+        raise AssertionError("snapshot of a missing Desktop should fail")
+    except desktop.DesktopError:
+        pass
+
+
 @test("check for updates: version compare, newer / latest / offline (no network used)")
 def t_update(tmp: Path):
     from pbi_bridge import update as u
@@ -771,6 +812,7 @@ def main() -> int:
         t_new(tmp, copy)
         t_fixes(tmp, copy)
         t_lane(tmp, copy)
+        t_snapshot(tmp)
         t_update(tmp)
         if "--live" in sys.argv:
             try:

@@ -448,14 +448,17 @@ def reset_report_state(page: Optional[str] = None, slicers: bool = True, filters
 
 @mcp.tool()
 def screenshot_page(page: Optional[str] = None, wait_for_render: bool = True, max_width: int = 1600):
-    """Screenshot of just the report canvas, taken once every visual has stopped animating/loading (each visual is
-    watched on its own). A visual that never stops moving is named in the result instead of delaying the shot.
-    page: switch to this page first."""
-    _, cv = _canvas_for(page)
-    if not wait_for_render:
+    """Screenshot of the report canvas once visuals stop loading/animating; a visual that never stops is
+    named instead of delaying the shot. page: switch to it first."""
+    shot = _snapshot_page(page, max_width, wait_for_render)
+    p, cv = (None, None) if shot is not None else _canvas_for(page)
+    if shot is not None:
+        png, st = shot
+    elif not wait_for_render:
         png, _ = desktop.screenshot_region(cv["host"], cv["inst"]["hwnd"], max_width, stable=False)
         return Image(data=png, format="png")
-    png, st = desktop.screenshot_canvas(cv, max_width, timeout=10)
+    else:
+        png, st = desktop.screenshot_canvas(cv, max_width, timeout=10)
     if st["stillMoving"]:
         return [f"Taken after {st['seconds']}s. Still moving (never settles, check with performance_audit "
                 f"animation_visuals): {st['stillMoving']}", Image(data=png, format="png")]
@@ -467,8 +470,69 @@ def screenshot_visual(page: str, visual: str, wait_for_render: bool = True) -> I
     """Close-up screenshot of one visual (by name or title), after it has finished rendering."""
     p, cv = _canvas_for(page)
     rect, _ = _visual_screen_rect(p, page, visual, cv)
+    pid = p.resolve_page(page)
+    grab = _snapshot_grab(p, pid, cv, rect)
+    if grab is not None:
+        try:
+            img, _ = desktop.stable_frames(grab, 8) if wait_for_render else (grab(), True)
+            return Image(data=desktop._png(img, 1200), format="png")
+        except desktop.DesktopError:
+            pass   # Desktop's own snapshot failed: capture the window instead
     png, _ = desktop.screenshot_region(rect, cv["inst"]["hwnd"], 1200, stable=wait_for_render, timeout=8)
     return Image(data=png, format="png")
+
+
+def _snapshot_grab(p: rpt.ReportProject, pid: Optional[str], cv: dict, rect):
+    """A frame source for Desktop's own snapshot of `rect` (screen pixels inside the canvas) on page pid, one pixel
+    per page unit (capped at 1200), or None when it can't be used (page unknown, no bridge, minimized)."""
+    if not pid or not desktop.bridge_available(cv["inst"]["pid"]):
+        return None
+    l, t, r, b = cv["host"]
+    pw, ph = p._page_size(pid)
+    sx, sy = pw / max(1, r - l), ph / max(1, b - t)
+    region = ((rect[0] - l) * sx, (rect[1] - t) * sy, (rect[2] - rect[0]) * sx, (rect[3] - rect[1]) * sy)
+    try:
+        return desktop.snapshot_source(cv["inst"]["pid"], pid, region, int(min(1200, max(200, region[2]))))
+    except desktop.DesktopError:
+        return None
+
+
+def _snapshot_page(page: Optional[str], max_width: int, wait: bool):
+    """(png, settle info) of a page rendered by Desktop itself, or None to fall back to a window capture. Needs no
+    accessibility read of the canvas: visual boxes come from the page layout. The page must be known: the one asked
+    for (switched to first, as before), the only page, or the page Desktop shows (from a page tab seen earlier)."""
+    p = _project()
+    inst = _open_inst(p)
+    if not desktop.bridge_available(inst["pid"]):
+        return None
+    if page:
+        pid = p.resolve_page(page)
+        desktop.goto_page(inst["report"], p._page_display(pid))
+    else:
+        ids = _page_ids(p, None)
+        shown = desktop.shown_page(inst["report"]) if len(ids) > 1 else None
+        pid = ids[0] if len(ids) == 1 else (p.resolve_page(shown) if shown else None)
+    if not pid:
+        return None
+    pw, ph = p._page_size(pid)
+    boxes = []
+    for vf in _visual_files(p, pid):
+        d = read_json(vf)
+        pos = d.get("position") or {}
+        if d.get("isHidden") or d.get("parentGroupName") or not pos:
+            continue
+        x, y, w, h = (float(pos.get(k, 0)) for k in ("x", "y", "width", "height"))
+        vtype = re.sub(r"[0-9A-F]{32}$", "", (d.get("visual") or {}).get("visualType") or "visual")   # custom visual id
+        boxes.append({"rect": (x, y, x + w, y + h), "label": rpt._visual_title(d) or f"(untitled {vtype})"})
+    try:
+        # one unit short of the page edge: Desktop draws its page border just inside a full-page region
+        grab = desktop.snapshot_source(inst["pid"], pid, (0, 0, pw - 1, ph - 1), min(max_width, 1024))
+        if not wait:
+            return desktop._png(grab(), max_width), {"stillMoving": [], "seconds": 0}
+        img, st = desktop.wait_settled((0, 0, pw - 1, ph - 1), inst["hwnd"], boxes, timeout=10, grab=grab)
+        return desktop._png(img, max_width), st
+    except desktop.DesktopError:
+        return None   # minimized, bridge busy or changed: capture the window instead
 
 
 @mcp.tool()
