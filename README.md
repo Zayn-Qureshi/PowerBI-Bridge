@@ -118,6 +118,32 @@ Windows SmartScreen or antivirus may warn about the unsigned exe on first start;
 | `pbi_bridge/report.py` | PBIR report files: pages, visuals, filters, backups, validation |
 | `pbi_bridge/desktop.py` | Desktop window: find/open/save/close, popups, canvas location, window capture (PrintWindow), clicks |
 
+## New in 1.2.0
+
+**Never stuck, and ready for Desktop updates**
+- Every call has a time limit, and the bridge keeps answering while one runs. If Power BI Desktop stops
+  responding, the call returns `[DESKTOP_UNRESPONSIVE]` with the step it stopped at; model queries and changes,
+  `status`, `doctor` and closing Desktop keep working meanwhile. Slow DAX queries end with `[QUERY_TIMEOUT]`.
+- `doctor` and `status` warn when Power BI Desktop is newer than the tested version, or a project uses newer report
+  file formats. `PowerBI-Bridge.exe --compat-check` checks every part of the bridge against your Desktop on a
+  sample report in about 2 minutes. Tested with Power BI Desktop December 2026 (2.161.851.0).
+
+**Fixes**
+- Deleted or undone measures no longer come back after Desktop saves or reloads.
+- Renaming a measure, column or table updates the visuals and measures that use it.
+- Invalid DAX, unknown fields, visual types and colours, duplicate page names and text values in number filters are
+  refused before anything changes; filter values that match no data get a warning; a failed edit leaves nothing
+  behind.
+- Changing a page colour keeps its background image; backups include images and custom visuals.
+- `power_query set` and calculated-table updates work again.
+- Dropdown slicers can be clicked (`interact`), also in the December 2026 Desktop.
+- Dashboard and focus layouts keep every visual on the page and give tables room.
+- Screenshots no longer wait on visuals that never stop moving, and leave out the page tabs; hover shots show the
+  visual and its tooltip; the mouse pointer is put back after clicks and hovers.
+- `--compat-check` and live tests take their test copies off Desktop's Recent list. While another Power BI Desktop
+  is open the list can't be changed, so the next run with Desktop closed removes them.
+- New error codes: `NAME_CONFLICT`, `AMBIGUOUS_PATH`, `BAD_QUERY`, `INVALID_ARGUMENT`, `NEEDS_REFRESH`.
+
 ## New in 1.1.0
 
 - **Check for updates** button in the control panel: says whether a newer release is on GitHub and opens its
