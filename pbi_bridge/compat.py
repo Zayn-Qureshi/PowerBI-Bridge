@@ -21,12 +21,12 @@ from typing import Any, Optional
 
 from .paths import DATA
 
-TESTED_DESKTOP = "2.156.951.0"     # the version the current release was tested on (update before each release)
+TESTED_DESKTOP = "2.161.851.0"     # the version the current release was tested on (update before each release)
 RECORD = DATA / "compat_check.json"
 # the newest PBIR file formats ($schema versions) seen in projects saved by TESTED_DESKTOP; the bridge reads and
 # writes these. A project saved by a newer Desktop may use newer ones.
-TESTED_SCHEMAS = {"report": "3.3.0", "page": "2.1.0", "pagesMetadata": "1.1.0", "versionMetadata": "1.0.0",
-                  "visualContainer": "2.11.0"}
+TESTED_SCHEMAS = {"report": "3.5.0", "page": "2.1.0", "pagesMetadata": "1.1.0", "versionMetadata": "1.0.0",
+                  "visualContainer": "2.16.0"}
 _SCHEMA_RE = re.compile(r'"\$schema"\s*:\s*"[^"]*/definition/([A-Za-z]+)/(\d+(?:\.\d+)*)/schema\.json"')
 
 _version_cache: dict = {}
@@ -305,6 +305,11 @@ def run_check(say=print) -> dict:
               lambda: expect(len(call("interact", {"action": "click_slicer", "page": page, "visual": slicer,
                                                    "item": "North"})[1]) == 1, "no image"))
     finally:
+        written = {}
+        try:   # the formats this Desktop wrote when it saved the sample
+            written = project_schemas(work / "Sample.Report" / "definition")
+        except Exception:
+            pass
         try:
             if desktop.is_open(CHECK_NAME):
                 from . import lane
@@ -315,11 +320,15 @@ def run_check(say=print) -> dict:
         shutil.rmtree(work, ignore_errors=True)
         shutil.rmtree(DATA / "model_snapshots" / CHECK_NAME, ignore_errors=True)   # its undo points
     passed = bool(results) and all(r["ok"] for r in results)
+    newer = sorted(f"{k} {v} (tested {TESTED_SCHEMAS[k]})" for k, v in written.items()
+                   if k in TESTED_SCHEMAS and version_tuple(v) > version_tuple(TESTED_SCHEMAS[k]))
     rec = {"desktop": installed, "bridge": __version__, "date": time.strftime("%Y-%m-%d %H:%M"), "passed": passed,
-           "results": results}
+           "results": results, "fileFormats": written, "newerFileFormats": newer}
     save_record(rec)
     failed_layers = sorted({r["layer"] for r in results if not r["ok"]})
     say("")
+    if newer:
+        say("Report file formats newer than tested, written by this Desktop: " + ", ".join(newer))
     if passed:
         say(f"PASSED: every layer works with Power BI Desktop {installed}.")
     else:

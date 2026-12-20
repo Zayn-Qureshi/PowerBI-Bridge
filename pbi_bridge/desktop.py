@@ -1424,10 +1424,15 @@ def click_text_in(element, text: str, ctrl: bool = False, exclude: Optional[set]
 DROPDOWN_CHEVRON = "\ue118"   # the icon-font arrow of a dropdown slicer's box
 
 
-def open_dropdown_items(rv, slicer_element, timeout: float = 3.0) -> list:
-    """Open a dropdown slicer (click its box) and return its items. Desktop draws the open list in a popup at
-    the top of the report page, outside the slicer's own box."""
-    _step("opening a dropdown slicer")
+def _dropdown_box(slicer_element):
+    """The slicer's dropdown box as a UI Automation ComboBox (Desktop from December 2026 exposes one), or None."""
+    try:
+        return next((e for e in slicer_element.descendants() if e.element_info.control_type == "ComboBox"), None)
+    except Exception:
+        return None
+
+
+def _click_dropdown_arrow(slicer_element) -> None:
     arrow = [e for e in slicer_element.descendants() if (e.element_info.name or "") == DROPDOWN_CHEVRON]
     if arrow:
         r = arrow[0].rectangle()
@@ -1435,12 +1440,46 @@ def open_dropdown_items(rv, slicer_element, timeout: float = 3.0) -> list:
     else:   # the box fills the lower part of the slicer, under its header
         r = slicer_element.rectangle()
         click_at((r.left + r.right) // 2, r.bottom - max(12, r.height() // 4))
-    deadline = time.time() + timeout
-    while True:
-        items = _walk(rv, lambda e: _cls(e) == "slicerItemContainer", max_depth=24)
-        if items or time.time() >= deadline:
-            return items
-        time.sleep(0.3)
+
+
+def dropdown_items(rv) -> list:
+    """The items of the dropdown list that is open now ([] when none is). Desktop draws the open list in a popup
+    at the top of the report page, outside the slicer's own box."""
+    return _walk(rv, lambda e: _cls(e) == "slicerItemContainer", max_depth=24)
+
+
+def open_dropdown_items(rv, slicer_element, timeout: float = 4.0) -> list:
+    """Open a dropdown slicer and return its items. First the box's own expand action (no mouse), then a click
+    on its arrow, twice if needed: a click right after another click on the page is sometimes not taken."""
+    _step("opening a dropdown slicer")
+    box = _dropdown_box(slicer_element)
+    tries = ([lambda: box.expand()] if box is not None else []) + [lambda: _click_dropdown_arrow(slicer_element)] * 2
+    for attempt in tries:
+        try:
+            attempt()
+        except Exception:
+            continue
+        deadline = time.time() + timeout
+        while True:
+            items = dropdown_items(rv)
+            if items:
+                return items
+            if time.time() >= deadline:
+                break
+            time.sleep(0.3)
+    return []
+
+
+def close_dropdown(slicer_element) -> None:
+    """Close an open dropdown list again (its box's collapse action, else a click on its arrow)."""
+    box = _dropdown_box(slicer_element)
+    if box is not None:
+        try:
+            box.collapse()
+            return
+        except Exception:
+            pass
+    _click_dropdown_arrow(slicer_element)
 
 
 def click_item(items: list, text: str, ctrl: bool = False) -> bool:
