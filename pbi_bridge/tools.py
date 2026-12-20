@@ -14,77 +14,65 @@ from typing import Any, Literal, Optional
 
 # tool -> (summary, {action: original function name}, default action or None)
 GROUPS: dict[str, tuple[str, dict[str, str], Optional[str]]] = {
-    "project": ("Find Power BI projects (.pbip) on this PC and choose the one report tools work on.",
+    "project": ("Find .pbip projects and choose the one report tools work on.",
                 {"find": "find_projects", "set": "set_project"}, None),
-    "desktop": ("Control the Power BI Desktop window: open, close, save, reload, refresh data, go to a page, "
-                "click a ribbon button, dismiss popups, close extra windows, publish.",
+    "desktop": ("Control the Power BI Desktop window.",
                 {"open": "open_report", "close": "close_report", "save": "save_report", "reload": "reload_report",
                  "refresh": "refresh_data", "go_to_page": "go_to_page", "click_button": "click_desktop_button",
                  "dismiss_popups": "dismiss_popups", "cleanup": "cleanup_instances", "publish": "publish_report"},
                 None),
-    "screenshot": ("See the open report: a page (default), one visual, the whole Desktop window, or an animated GIF.",
+    "screenshot": ("See the open report.",
                    {"page": "screenshot_page", "visual": "screenshot_visual", "window": "screenshot",
                     "gif": "record_gif"}, "page"),
-    "interact": ("Use the open report like a person: click a slicer item, hover a visual (tooltip), click a visual.",
+    "interact": ("Use the open report like a person (brings Desktop to the front).",
                  {"click_slicer": "click_slicer", "hover": "hover_visual", "click": "click_visual"}, None),
-    "dax": ("Check and measure DAX: validate an expression, run DAX tests, time a query, measure dependencies, "
-            "slowest measures.",
+    "dax": ("Check and time DAX.",
             {"validate": "validate_dax", "test": "assert_dax", "profile": "profile_query",
              "dependencies": "measure_dependencies", "profile_measures": "profile_measures"}, None),
-    "measure": ("Create measures (live): a DAX measure, time-intelligence variants, a colour measure for "
-                "conditional formatting, or set the number format of a measure/column.",
+    "measure": ("Measures (live).",
                 {"create": "create_measure", "time_intelligence": "add_time_intelligence",
                  "color": "create_color_measure", "number_format": "set_number_format"}, None),
-    "table": ("Create and inspect tables (live): calculated, import (Power Query), date table, columns, "
-              "calculated columns, hierarchies, calculation groups, profile a table's data.",
+    "table": ("Tables and columns (live).",
               {"calculated": "create_calculated_table", "import": "create_import_table", "date": "create_date_table",
                "add_column": "add_column", "calculated_column": "create_calculated_column",
                "hierarchy": "create_hierarchy", "calculation_group": "create_calculation_group",
                "profile": "profile_table"}, None),
     "power_query": ("Read or change Power Query (M) scripts (live). Run desktop(action='refresh') afterwards.",
                     {"get": "get_power_query", "set": "set_power_query", "set_shared": "set_shared_query"}, None),
-    "relationship": ("Create, change or delete relationships, or get suggestions from the data (live).",
+    "relationship": ("Relationships (live). Delete one with model(action='delete').",
                      {"create": "create_relationship", "update": "update_relationship",
                       "suggest": "suggest_relationships"}, None),
-    "role": ("Row-level security: create a role, or test a query as that role (live).",
+    "role": ("Row-level security (live).",
              {"create": "create_role", "test": "test_role"}, None),
-    "model": ("Other model changes (live): set any property, delete an object, run TMSL, list model snapshots "
-              "(saved before every model edit), write model documentation.",
+    "model": ("Other model changes (live); a snapshot is saved before every model edit.",
               {"set_property": "set_property", "delete": "delete_model_object", "tmsl": "execute_tmsl",
                "snapshots": "list_model_snapshots", "document": "document_model"}, None),
-    "page": ("Report pages (edits the .pbip files; the report must be closed, or use edit_report): list, add, "
-             "update, delete, duplicate, reorder, background, auto layout, mobile layout.",
+    "page": ("Report pages (edits the .pbip files; prefer edit_report for several changes).",
              {"list": "list_pages", "add": "add_page", "update": "update_page", "delete": "delete_page",
               "duplicate": "duplicate_page", "reorder": "reorder_pages", "background": "set_page_background",
               "auto_layout": "auto_layout", "mobile_layout": "generate_mobile_layout"}, None),
-    "visual": ("Report visuals (edits the .pbip files; the report must be closed, or use edit_report): list, "
-               "visual types, read/write raw JSON, add, add text box, set or remove fields, change type, "
-               "move/resize, delete.",
+    "visual": ("Report visuals (edits the .pbip files; prefer edit_report for several changes).",
                {"list": "list_visuals", "types": "visual_types", "get_json": "get_visual_json",
                 "set_json": "set_visual_json", "add": "add_visual", "add_textbox": "add_textbox",
                 "set_fields": "set_visual_fields", "remove_field": "remove_visual_field",
                 "change_type": "change_visual_type", "move": "move_visual", "delete": "delete_visual"}, None),
-    "format_visual": ("Format a visual (title, colours, labels, legend), colour it by a measure, or style a slicer.",
+    "format_visual": ("Format visuals (edits the .pbip files).",
                       {"format": "format_visual", "color_by_measure": "color_by_measure",
                        "style_slicer": "style_slicer"}, "format"),
-    "filter": ("Report, page and visual filters, and the slicer/filter state saved in the files (a common cause "
-               "of 'wrong numbers').",
+    "filter": ("Filters, and slicer/filter state saved in the files (a common cause of 'wrong numbers').",
                {"add": "add_filter", "list": "list_filters", "remove": "remove_filter",
                 "saved_state": "list_saved_state", "reset_state": "reset_report_state"}, None),
-    "theme": ("Apply a report theme (preset or JSON), or build one from an image.",
+    "theme": ("Report themes.",
               {"apply": "apply_theme", "from_image": "theme_from_image"}, None),
-    "backup": ("Undo: 'timeline' lists undo points for report AND model edits together, 'undo' brings both back to "
-               "one point in one step. Also report-only backups (list, rollback, diff) and git commit.",
+    "backup": ("Undo for report AND model edits, report backups, git commit.",
                {"timeline": "list_timeline", "undo": "undo_to",
                 "list": "list_backups", "rollback": "rollback_report", "diff": "diff_report",
                 "git_commit": "git_commit_project"}, None),
-    "custom_visual": ("Custom visuals (.pbiviz): list, install, build, build+install+screenshot loop, new project.",
+    "custom_visual": ("Custom visuals (.pbiviz).",
                       {"list": "list_custom_visuals", "install": "install_custom_visual",
                        "build": "build_custom_visual", "dev_loop": "custom_visual_dev_loop",
                        "scaffold": "scaffold_custom_visual"}, None),
-    "check_report": ("Check the report: full review (default: layout, design, data issues), 'data' (does every "
-                     "visual show the right numbers: errors, empty visuals and why, values on screen vs the model), "
-                     "layout only, file/schema validation, image measures.",
+    "check_report": ("Check the report. Run action='data' before calling report work done.",
                      {"review": "review_report", "data": "check_data", "layout": "check_layout",
                       "validate": "validate_report",
                       "image_measures": "lint_image_measures"}, "review"),
@@ -116,6 +104,9 @@ def modernize(text: str) -> str:
     def sub(m: re.Match) -> str:
         old, paren = m.group(1), m.group(2)
         tool, action = ROUTE[old]
+        s, i, j = m.string, m.start(), m.end(1)
+        if paren is None and i > 0 and j < len(s) and s[i - 1] == s[j] and s[j] in "'\"":
+            return old   # a quoted value such as 'action': 'auto_layout' is not an old tool name
         if paren is None:
             return f"{tool}(action='{action}')"
         rest = m.string[m.end():m.end() + 1]
@@ -165,7 +156,7 @@ def _make(tool: str, summary: str, actions: dict[str, str], default: Optional[st
     params: dict[str, inspect.Parameter] = {}
     types: dict[str, set] = {}
     spec: dict[str, tuple[list[str], list[str]]] = {}
-    lines = []
+    lines = []   # each action: its description, then (required args; optional args)
     for action, old in actions.items():
         fn = ORIGINALS[old]
         sig, hints = inspect.signature(fn), _hints(fn)
@@ -175,8 +166,9 @@ def _make(tool: str, summary: str, actions: dict[str, str], default: Optional[st
         for n in need + opt:
             types.setdefault(n, set()).add(_base(hints.get(n, Any)))
         desc = modernize(re.sub(r"\s+", " ", inspect.getdoc(fn) or "").strip())   # whole text: allowed values matter
-        lines.append(f"- {action}: {desc}" + (f" Needs {', '.join(need)}." if need else "")
-                     + (f" Optional: {', '.join(opt)}." if opt else ""))
+        args = "; ".join(p for p in ((f"needs {', '.join(need)}" if need else ""),
+                                     (f"optional {', '.join(opt)}" if opt else "")) if p)
+        lines.append(f"- {action}: {desc}" + (f" ({args})" if args else ""))
     ann: dict[str, Any] = {}
     act_type = Literal.__getitem__(tuple(actions))
     params["action"] = inspect.Parameter("action", inspect.Parameter.KEYWORD_ONLY, annotation=act_type,

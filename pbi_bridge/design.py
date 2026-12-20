@@ -423,16 +423,14 @@ REPORT_EDIT_TOOLS = {
 @mcp.tool()
 def edit_report(steps: list[dict], reopen: bool = True, screenshot_page: Optional[str] = None,
                 stop_on_error: bool = True, all_or_nothing: bool = False):
-    """Make several report edits in one round, then validate and (optionally) screenshot a page.
-    If the report is open in Desktop, it stays open: Desktop's unsaved work is saved, the edits are written and
-    Desktop reloads the files once (a few seconds; unsaved model changes are kept), then saves. Desktops that
-    cannot reload (older version, bridge turned off) are closed, edited and reopened instead.
-    steps: [{'tool': 'visual', 'action': 'add', 'args': {'page': ..., 'visual_type': ..., 'fields': [...]}},
-            {'tool': 'format_visual', 'args': {...}}, {'tool': 'page', 'action': 'auto_layout', 'args': {...}}, ...]
-    Allowed: the report-editing actions of page, visual, format_visual, filter (add, remove, reset_state), theme,
-    custom_visual (install) and backup (rollback).
-    A step that fails changes nothing; with stop_on_error the steps after it are skipped and the ones before it
-    stay. all_or_nothing=True undoes every step if any fails."""
+    """Several report edits in one round, then validate and optionally screenshot a page. An open report stays
+    open: Desktop's work is saved, the edits are written and Desktop reloads the files once (unsaved model changes
+    are kept). Desktops that cannot reload are closed, edited and reopened.
+    steps: [{'tool': 'visual', 'action': 'add', 'args': {'page': ..., 'visual_type': ..., 'fields': {...}}},
+            {'tool': 'page', 'action': 'auto_layout', 'args': {...}}, ...]
+    Allowed: report-editing actions of page, visual, format_visual, filter (add, remove, reset_state), theme,
+    custom_visual (install), backup (rollback). A failed step changes nothing; stop_on_error skips the rest;
+    all_or_nothing=True undoes every step if any fails."""
     from . import tools
     from .errors import explain
     from .server import _live_finish, _live_prepare, _open_instance, _take_lock, open_report

@@ -636,17 +636,14 @@ def lint_animation(folder: str | Path) -> list[dict]:
 @mcp.tool()
 def performance_audit(page: Optional[str] = None, visual_queries: bool = True, model: bool = True,
                       animation_visuals: Optional[list[str]] = None, animation_slicer_test: bool = True) -> dict:
-    """Why a report is slow or heavy, ranked, each with a fix:
-    - visual_queries: times every visual's query (cold and warm cache) on the open report; slowest first.
-    - model: biggest and highest-cardinality columns, unused columns, auto date/time tables, two-way filters,
-      calculated columns that could be measures, oversized SVG measures.
-    - page weight: visuals per page, custom visuals, large images and visual bundles (files only).
-    - animation_visuals=['Region Map 3D', ...]: full animation check of each visual (needs page; report open):
-      replays the page twice (page switch, or a report reload for one-page reports, after a confirmed save) and
-      reports loading, each animation (length, steps per second, freezes), animations that play twice, flickers,
-      whether it ends, stays put and ends the same each time, and idle CPU afterwards.
-      animation_slicer_test: also clicks a value in a slicer on the page (takes the mouse for a moment), checks the
-      visual animates to the new data and settles, then clicks again to restore the slicer and confirms it."""
+    """Why a report is slow or heavy, ranked, each with a fix: every visual's query time (cold and warm;
+    report open), model weight (big/high-cardinality and unused columns, auto date tables, two-way filters,
+    calculated columns that could be measures, large SVG measures), page weight (visual count, custom visuals,
+    large images).
+    animation_visuals=['Region Map 3D', ...] (needs page; report open): replays the page twice and reports loading,
+    each animation (length, smoothness, freezes, repeats, flicker), whether it settles, and idle CPU.
+    animation_slicer_test: also clicks a slicer value (takes the mouse briefly), checks the visual animates and
+    settles, then restores the slicer."""
     p = S.project or (_project() if S.conn else None)
     findings: list[dict] = []
     out: dict[str, Any] = {}

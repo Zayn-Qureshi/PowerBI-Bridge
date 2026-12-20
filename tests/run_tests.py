@@ -87,6 +87,7 @@ def t_tools():
             raise AssertionError("no error")
         except Exception as e:
             assert "[BAD_ARGUMENTS]" in str(e) and expect in str(e), str(e)[:300]
+    assert tools.modernize("{'tool': 'page', 'action': 'auto_layout'}") == "{'tool': 'page', 'action': 'auto_layout'}"
     assert tools.modernize("call list_visuals, then close_report(force=True) or set_project()") == \
         "call visual(action='list'), then desktop(action='close', force=True) or project(action='set')"
     size = len(json.dumps([t.model_dump(exclude_none=True) for t in __import__("asyncio").run(mcp.list_tools())]))

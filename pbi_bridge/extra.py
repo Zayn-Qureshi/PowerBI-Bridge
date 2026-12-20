@@ -143,10 +143,9 @@ def go_to_page(page: str) -> dict:
 
 @mcp.tool()
 def doctor(windows: bool = False) -> dict:
-    """Check this PC and the current setup (Power BI Desktop, .NET, engine libraries, open reports, UI language,
-    display scaling, project location, Node/pbiviz/Git) and say how to fix each problem.
-    windows=True also lists every Power BI Desktop window and dialog with its buttons: use it when something
-    seems stuck (a sign-in, privacy-level, file-recovery or error dialog is often hidden behind the main window)."""
+    """Check this PC and setup (Desktop, .NET, engine libraries, open reports, UI language, scaling, project,
+    Node/pbiviz/Git) with a fix for each problem. windows=True lists every Desktop window and dialog with its
+    buttons: use it when something seems stuck (a dialog is often hidden behind the main window)."""
     from . import doctor as d
     try:
         inst = desktop.list_instances()
@@ -695,9 +694,8 @@ def color_by_measure(page: str, visual: str, measure: str, target: str = "dataPo
 
 @mcp.tool()
 def create_color_measure(table: str, name: str, value_measure: str, rules: list[dict], default_color: str = "#8A94A6") -> dict:
-    """Create a measure that returns a colour from rules, for color_by_measure (live model).
-    rules: [{'op': '>=', 'value': 1, 'color': '#2E7D32'}, {'op': '<', 'value': 0.9, 'color': '#C62828'}] (first match wins).
-    value_measure: e.g. '[Attainment %]' or any DAX expression."""
+    """Create a measure returning a colour for color_by_measure (live). rules: [{'op': '>=', 'value': 1,
+    'color': '#2E7D32'}, ...], first match wins. value_measure: '[Attainment %]' or any DAX."""
     ops = {">", ">=", "<", "<=", "=", "<>"}
     parts = []
     for r in rules:
@@ -815,10 +813,9 @@ def _apply_theme_doc(p: rpt.ReportProject, doc: dict) -> str:
 @mcp.tool()
 def apply_theme(preset: Optional[str] = None, theme: Optional[dict] = None, name: Optional[str] = None,
                 reset_overrides: bool = False) -> dict:
-    """Apply a report theme. preset: linkedin | navy | dark | earth; or theme = a full Power BI theme JSON object.
-    Page and visual colours set explicitly (page background colour, visual background, title colour) win over any
-    theme: they are listed in overrides. reset_overrides=True removes them so the theme shows everywhere
-    (background images stay). Custom visuals may draw their own colours: check them with a screenshot."""
+    """Apply a theme. preset: linkedin | navy | dark | earth, or theme = full theme JSON. Colours set on pages
+    or visuals win over the theme and are listed in overrides; reset_overrides=True removes them (background
+    images stay). Custom visuals may keep their own colours: check with a screenshot."""
     if theme:
         doc = dict(theme)
         doc.setdefault("name", name or "CustomTheme")
@@ -1003,11 +1000,9 @@ def _scalar(c: tom.Connection, dax: str) -> Any:
 
 @mcp.tool()
 def suggest_relationships(min_overlap: float = 0.8) -> list[dict]:
-    """Propose missing relationships: key columns (numbers, dates, or text named like an id/key/code) with the same
-    name in two tables where one side is unique and most values of the other side exist in it. Descriptive text
-    columns (City, Name, ...) are not proposed. A pair of tables already joined through other tables is marked:
-    a second active path would be ambiguous, so it can only be added inactive. Nothing is created; use
-    create_relationship."""
+    """Propose missing relationships between key columns (numbers, dates, id/key/code text) with the
+    same name, one side unique. Pairs already joined through other tables can only be added inactive (marked).
+    Nothing is created."""
     c = _conn()
     info = tom.describe(c, include_expressions=False)
     rels = info.get("relationships", [])
@@ -1088,9 +1083,9 @@ def suggest_relationships(min_overlap: float = 0.8) -> list[dict]:
 @mcp.tool()
 def create_date_table(name: str = "Date", start: Optional[str] = None, end: Optional[str] = None,
                       fiscal_year_start_month: int = 1, relate_to: Optional[list[str]] = None) -> dict:
-    """Create a calculated date table (Year, Quarter, Month, MonthName, Week, Day, fiscal year, sort columns),
-    mark it as the date table, and relate it to date columns (relate_to=['Sales[OrderDate]']).
-    start/end default to the earliest/latest date in the model's date columns (whole years)."""
+    """Create a calculated date table (year, quarter, month, week, day, fiscal year, sort columns), mark it
+    as the date table and relate it to relate_to=['Sales[OrderDate]']. start/end default to the model's
+    earliest/latest dates (whole years)."""
     c = _conn()
     if not (start and end):
         info = tom.describe(c, include_expressions=False)
@@ -1314,10 +1309,8 @@ def _used_fields(p: rpt.ReportProject) -> set[tuple[str, str]]:
 
 @mcp.tool()
 def review_report(page: Optional[str] = None) -> dict:
-    """Audit the report: layout problems, design (text contrast, font sizes and families, too many colours, grid),
-    saved slicer selections, untitled visuals, crowded pages, broken field references, unused measures, and
-    (if the report is open) image measures without the ImageUrl category. For speed and model weight use
-    performance_audit."""
+    """Audit the report: layout, design (contrast, fonts, colours, grid), saved slicer selections, untitled
+    visuals, crowded pages, broken field references, unused measures, image measures without ImageUrl."""
     p = _project()
     findings = []
     model_fields = rpt.read_model_fields(p.model_dir) if p.model_dir else {}
@@ -1380,8 +1373,8 @@ MOBILE_SCHEMA = "https://developer.microsoft.com/json-schemas/fabric/item/report
 
 @mcp.tool()
 def generate_mobile_layout(page: str, width: int = 320, gap: int = 8, overwrite: bool = False) -> dict:
-    """Create the phone layout of a page: visuals stacked top-to-bottom in reading order, cards/KPIs two per row,
-    slicers and charts full width. Skips visuals that already have a mobile position unless overwrite=True."""
+    """Create a page's phone layout: visuals stacked in reading order, cards/KPIs two per row.
+    Visuals already placed are kept unless overwrite=True."""
     p = _editable()
     b = p.backup("mobile-layout")
     pid = p.resolve_page(page)

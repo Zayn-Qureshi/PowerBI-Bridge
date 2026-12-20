@@ -513,12 +513,9 @@ def _screen_check(p: rpt.ReportProject, pid: str, items: list[dict], inst: dict)
 
 @mcp.tool()
 def check_data(page: Optional[str] = None, screen: bool = True) -> dict:
-    """Does every visual show the right data? For each visual, runs the query it needs (with the report, page and
-    visual filters and saved slicer selections) and reports errors, empty results (and why: no rows in the model ->
-    refresh; filters remove everything; blank measure). With screen=True and the report open, also reads what Desktop
-    shows (visual errors, (Blank) cards, table/matrix/card values) and compares it with the model.
-    page: one page (Desktop is switched to it for the screen check); default all pages, screen check for the page
-    Desktop is showing."""
+    """Does every visual show the right data? Runs each visual's query (with its filters and saved slicer
+    selections) and reports errors and empty results with the reason. screen=True (report open) also compares what
+    Desktop shows with the model. page: one page; default all pages (screen check on the page Desktop shows)."""
     p = _project()
     c = _conn()
     pids = [p.resolve_page(page)] if page else [x for x in p._pages_meta().get("pageOrder", [])

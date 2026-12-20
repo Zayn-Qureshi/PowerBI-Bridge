@@ -564,10 +564,9 @@ def profile_table(table: str, sample_rows: int = 5) -> dict:
 def create_measure(table: str, name: str, expression: str, format_string: Optional[str] = None,
                    display_folder: Optional[str] = None, description: Optional[str] = None,
                    hidden: Optional[bool] = None, allow_errors: bool = False) -> dict:
-    """Create or update a measure (live). format_string e.g. '#,0', '0.0%', '\\$#,0.00'.
-    The DAX is checked first: a syntax error or a name that doesn't exist is refused and nothing is saved
-    (allow_errors=True saves it anyway, e.g. while the measure it uses is still to be made). An expression that only
-    fails at the grand total (e.g. VALUES of a column) is saved, with the message in check."""
+    """Create or update a measure (live). format_string e.g. '#,0', '0.0%', '\\$#,0.00'. Invalid DAX
+    (syntax, unknown names) is refused unless allow_errors=True; one failing only at the grand total is saved with
+    a note in check."""
     pre = _measure_precheck(table, name, expression)
     if pre and not allow_errors:
         raise tom.ModelError(f"DAX_ERROR: {table}[{name}] was not saved: {pre}")
@@ -727,10 +726,9 @@ def test_role(role: str, query: str, effective_user: Optional[str] = None) -> di
 @mcp.tool()
 def set_property(kind: str, name: str, property: str, value: Any, table: Optional[str] = None) -> dict:
     """Set any property. kind: table | column | measure | hierarchy | role | expression | model.
-    Common properties: Name (rename), Description, FormatString, DisplayFolder, IsHidden, DataType,
-    SummarizeBy (None/Sum/Count/...), SortByColumn (column name), DataCategory (e.g. City, Country, ImageUrl), Expression.
-    Renaming a table, column or measure also renames it in the DAX that uses it and, when the current project is
-    this report, in its visuals, filters and bookmarks."""
+    Common: Name (rename), Description, FormatString, DisplayFolder, IsHidden, DataType, SummarizeBy, SortByColumn,
+    DataCategory (City, Country, ImageUrl...), Expression. A rename also updates the DAX that uses it and, for the
+    current project, its visuals, filters and bookmarks."""
     _snapshot(f"prop-{name}-{property}")
     r = tom.set_property(_conn(), kind, name, property, value, table)
     if property.lower() == "name" and kind in ("measure", "column", "table") and r.get("old") != r.get("new"):
@@ -818,9 +816,9 @@ def open_report(pbip_path: Optional[str] = None) -> dict:
 
 @mcp.tool()
 def close_report(report: Optional[str] = None, save: bool = True, force: bool = False) -> dict:
-    """Close a report in Power BI Desktop. Saves first by default and confirms the save on disk before closing
-    (a failed save stops the close). save=False refuses when Desktop has unsaved changes unless force=True.
-    force=True also ends the process if it has not closed after the timeout (unsaved changes are lost)."""
+    """Close a report in Desktop. Saves first by default (a failed save stops the close). save=False refuses
+    when there are unsaved changes unless force=True; force=True also ends the process if it doesn't close
+    (unsaved changes are lost)."""
     r = desktop.close_report(report, save_first=save, force=force)
     if S.conn and (report is None or S.conn.label.lower() == r["closed"].lower()):
         S.conn = None
@@ -971,14 +969,11 @@ def reorder_pages(pages: list[str], active_page: Optional[str] = None) -> dict:
 def add_visual(page: str, visual_type: str, fields: dict[str, Any], title: Optional[str] = None,
                x: Optional[float] = None, y: Optional[float] = None, width: float = 400, height: float = 300,
                sort_by: Optional[str] = None, sort_descending: bool = True, slicer_mode: Optional[str] = None) -> dict:
-    """Add a visual. fields maps field wells to fields, e.g.
-    clusteredColumnChart: {"Category": ["Product[Category]"], "Y": ["Sales[Total Sales]"]}
-    lineChart: {"Category": ["Date[Month]"], "Y": ["Sales[Revenue]"], "Series": ["Product[Brand]"]}
-    card: {"Values": ["Sales[Total Sales]"]}  tableEx: {"Values": [...]}  pivotTable (matrix): {"Rows": [...], "Columns": [...], "Values": [...]}
-    slicer: {"Values": ["Date[Year]"]} with slicer_mode 'Dropdown' | 'Basic' | 'Between'
-    Numeric columns in value wells are summed automatically; write 'Avg(Table[Col])' etc. for another aggregation.
-    Leave x/y empty to place it in free space; page is 1280x720 by default. See visual_types() for all types.
-    An unknown visual type or field is refused before anything changes."""
+    """Add a visual. fields maps field wells to fields, e.g. clusteredColumnChart {"Category": ["Product[Category]"],
+    "Y": ["Sales[Total Sales]"]}; lineChart also "Series"; card/tableEx {"Values": [...]}; pivotTable (matrix) "Rows",
+    "Columns", "Values"; slicer {"Values": ["Date[Year]"]} with slicer_mode Dropdown | Basic | Between.
+    Numeric columns in value wells are summed; write 'Avg(Table[Col])' etc. for another aggregation.
+    No x/y: placed in free space (page 1280x720 by default). All types and wells: visual(action='types')."""
     pp = _project()
     pp.resolve_page(page)
     pp.build_query_state(pp.check_visual_type(visual_type), fields or {}, _resolver(pp))
@@ -1087,9 +1082,9 @@ def delete_visual(page: str, visual: str) -> dict:
 
 @mcp.tool()
 def auto_layout(page: str, columns: int = 2, header_height: int = 0, template: Optional[str] = None) -> dict:
-    """Tidy a page: headings on top, then a row of slicers, a row of cards/KPIs, then the other visuals in a grid.
-    template on an 8 px grid: 'dashboard' (heading + slicers in one bar, KPI row, charts 2 per row, tables at the
-    bottom) or 'focus' (KPIs/slicers in a left column, one large main chart, the rest beside it)."""
+    """Tidy a page on an 8 px grid: headings, slicers, cards/KPIs, then other visuals. template: 'dashboard'
+    (slicer bar, KPI row, charts 2 per row, tables at the bottom) or 'focus' (KPIs/slicers in a left column, one
+    large main chart)."""
     _project().resolve_page(page)
     if template and template not in ("dashboard", "focus"):
         raise rpt.ReportError("INVALID_ARGUMENT: template: dashboard | focus")
