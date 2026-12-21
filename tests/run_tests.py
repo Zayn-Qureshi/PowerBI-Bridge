@@ -790,7 +790,7 @@ def t_refresh(tmp: Path):
     def engine(c, tables=None, kind="full"):
         log.append("engine")
         new_tables.clear()
-        return {"ok": True, "messages": []}
+        return {"ok": not engine.error, "messages": [engine.error] if engine.error else []}
 
     def reopen(path=None):
         log.append("open")
@@ -815,29 +815,46 @@ def t_refresh(tmp: Path):
         for o, n, v in fakes:
             setattr(o, n, v)
         s.S.conn = Conn()
-        click.works = 1
+        click.works, engine.error = 1, ""
         r = s.refresh_data(timeout_seconds=10)
-        assert r["refreshed"] and log == ["click"] and "reopened" not in r, (r, log)
+        assert r["refreshed"] and log == ["engine", "unsaved"] and "reopened" not in r, (r, log)
         log.clear()
         desktop.RELOADED.add(71)                      # reloaded in place: saved, reopened, then refreshed
         r = s.refresh_data(timeout_seconds=10)
-        assert r["refreshed"] and r["reopened"] and log == [("close", True), "open", "click"], (r, log)
+        assert r["refreshed"] and r["reopened"] and log == [("close", True), "open", "engine", "unsaved"], (r, log)
         assert s.S.project is project
         log.clear()
-        new_tables.append("New")                      # a new table: the button would do nothing
+        new_tables.append("New")                      # a new table is named in the answer
         r = s.refresh_data(timeout_seconds=10)
         assert r["refreshed"] and r["loadedNewTables"] == ["New"] and log == ["engine", "unsaved"], (r, log)
         log.clear()
-        click.works = 0                               # the button is ignored: the engine is used, no long wait
+        engine.error = "Could not find file 'x.csv'"   # nothing Desktop's window could fix: reported at once
+        r = s.refresh_data(timeout_seconds=10)
+        assert not r["refreshed"] and log == ["engine"] and "x.csv" in r["messages"][0], (r, log)
+        log.clear()
+        engine.error = "The credentials provided are invalid"   # Desktop can ask the user: its button is pressed
+        r = s.refresh_data(timeout_seconds=10)
+        assert r["refreshed"] and log == ["engine", "click"], (r, log)
+        log.clear()
+        click.works = 0                               # the button is ignored: no long wait, says what to do
         t0 = time.time()
         r = s.refresh_data(timeout_seconds=60)
-        assert r["refreshed"] and log == ["click", "engine", "unsaved"] and time.time() - t0 < 10, (r, log)
+        assert not r["refreshed"] and "sign-in" in r["note"] and log == ["engine", "click"] and time.time() - t0 < 10, (r, log)
     finally:
         for o, n, v in keep:
             setattr(o, n, v)
         s.S.conn, s.S.project = conn, project
         desktop.RELOADED.discard(71)
         s.S.unsaved_model.pop(71, None)
+
+    import os
+    try:   # remembered for a restarted bridge
+        desktop.mark_reloaded(os.getpid())
+        desktop.RELOADED.discard(os.getpid())
+        assert desktop.was_reloaded(os.getpid()) and not desktop.was_reloaded(71)
+    finally:
+        desktop.RELOADED.discard(os.getpid())
+        desktop._reload_mark(os.getpid()).unlink(missing_ok=True)
 
     # how an open report picks up an edit: measures alone reload in place, any other object reopens
     base = frozenset({("table", "Sales"), ("measure", "Sales", "A")})

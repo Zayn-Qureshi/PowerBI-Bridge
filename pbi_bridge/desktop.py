@@ -695,7 +695,40 @@ def save(report: Optional[str] = None, project_dir: Optional[str] = None, timeou
 
 # Desktop windows (pid) whose files were reloaded in place since they opened. Desktop 2.161 loses its data-loading
 # session with such a reload ("Could not find a PackageSession"): Refresh does nothing until the report is reopened.
+# A small temp file remembers it too, for a bridge that was restarted (or a second one) while Desktop stayed open.
 RELOADED: set[int] = set()
+
+
+def _reload_mark(pid: int) -> Path:
+    """Named after the process and its start time: a new Desktop that gets the same pid has no mark."""
+    import tempfile
+    import psutil
+    return Path(tempfile.gettempdir()) / f"pbi-bridge-reloaded-{pid}-{int(psutil.Process(pid).create_time())}"
+
+
+def mark_reloaded(pid: int) -> None:
+    RELOADED.add(pid)
+    try:
+        for old in _reload_mark(pid).parent.glob("pbi-bridge-reloaded-*"):   # marks of closed Desktops
+            if not _alive(int(old.name.split("-")[3])):
+                old.unlink(missing_ok=True)
+        _reload_mark(pid).touch()
+    except Exception:
+        pass
+
+
+def was_reloaded(pid: int) -> bool:
+    if pid in RELOADED:
+        return True
+    try:
+        return _reload_mark(pid).exists()
+    except Exception:
+        return False
+
+
+def _alive(pid: int) -> bool:
+    import psutil
+    return psutil.pid_exists(pid)
 
 
 def reload_files(report: Optional[str] = None, model: bool = False, wait_canvas: float = 45.0) -> dict:
@@ -707,7 +740,7 @@ def reload_files(report: Optional[str] = None, model: bool = False, wait_canvas:
     t = time.time()
     with keep_user_focus(inst["pid"], inst["hwnd"]):
         bridge_call(inst["pid"], "file.reload/v1", {"args": {"reloadModelDefinition": bool(model)}}, timeout=180)
-        RELOADED.add(inst["pid"])
+        mark_reloaded(inst["pid"])
         app_state(inst["pid"])   # returns once Desktop accepts operations again
         end = time.time() + wait_canvas
         ready = False

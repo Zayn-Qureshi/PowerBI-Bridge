@@ -238,11 +238,11 @@ A wrong or missing argument returns `[BAD_ARGUMENTS]` with what that action take
 |---|---|
 | A monthly Desktop update renames UI parts (`visualContainerHost`, `reportView.html`) or ribbon labels | `doctor`/`status` warn on an untested Desktop version; `--compat-check` shows which part broke; time limits stop hangs; model, DAX and .pbip tools do not depend on the screen |
 | PBIR schema version change | `doctor` names file formats newer than the tested ones; `validate_report(check_schemas=True)`; schema versions are read from the project |
-| Desktop in another language | Translated labels and AutomationId matching; refresh falls back to the engine |
+| Desktop in another language | Translated labels and AutomationId matching; refresh loads the data through the engine |
 | OneDrive or antivirus locks a file during a write | Retries with backoff, then `FILE_LOCKED` |
 | Very long or non-English folder names | Long-path prefix on file reads and writes |
 | Two AI apps (or windows) edit the same project | Lock file for report and model edits, `PROJECT_LOCKED` |
-| Credentials, privacy-level or gateway prompts during refresh | `refresh_data` lists waiting dialogs; `doctor(windows=True)` |
+| Credentials, privacy-level or gateway prompts during refresh | `refresh_data` presses Desktop's own Refresh so it can ask, and lists waiting dialogs; `doctor(windows=True)` |
 | Unsigned exe flagged by SmartScreen | Folder build; allow once (code signing would remove the warning) |
 | A git repository above the project folder | `git_commit_project` only commits where the repository root is the project folder |
 | Large models: slow queries, memory | Row caps and query timeouts in the live-model tools |

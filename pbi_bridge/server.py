@@ -13,6 +13,7 @@ import atexit
 import json
 import logging
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -839,13 +840,17 @@ def save_report(report: Optional[str] = None) -> dict:
             **({"note": r["note"]} if r.get("note") else {})}
 
 
+# refresh errors that Desktop's own window can solve (sign-in, privacy levels); anything else is reported as it is
+_NEEDS_DESKTOP = re.compile(r"credential|authenticat|unauthori[sz]ed|access (is|was) (denied|forbidden)|log ?in failed|sign.?in|"
+                            r"privacy|Formula\.Firewall|0x80040E4D", re.I)
 REFRESH_START_S = 30   # Desktop shows its refresh dialog within seconds; none by now means the click did nothing
 
 
 @mcp.tool()
 def refresh_data(report: Optional[str] = None, timeout_seconds: int = 900) -> dict:
-    """Press Refresh in Power BI Desktop and wait until the data has reloaded. If the report's files were reloaded
-    in place since it opened (Desktop cannot refresh after that), it is saved and reopened first."""
+    """Reload the data and wait until it is done. If a source needs a sign-in, Desktop's own Refresh button is
+    pressed so it can ask the user. If the report's files were reloaded in place since it opened (Desktop cannot
+    refresh after that), it is saved and reopened first."""
     if report:
         inst = desktop.find_instance(report)
         c = _conn_for(inst)
@@ -854,7 +859,7 @@ def refresh_data(report: Optional[str] = None, timeout_seconds: int = 900) -> di
         inst = next((i for i in desktop.list_instances() if i["port"] == c.port), None)
     started = time.time()
     done: dict = {}
-    if inst and inst["pid"] in desktop.RELOADED:
+    if inst and desktop.was_reloaded(inst["pid"]):
         path = (desktop.app_state(inst["pid"]) or {}).get("currentFilePath")
         if not path:
             return {"refreshed": False, "note": "Desktop cannot refresh after its files were reloaded, and its file path "
@@ -881,17 +886,25 @@ def refresh_data(report: Optional[str] = None, timeout_seconds: int = 900) -> di
                 "messages": r["messages"], "lastRefresh": tom.max_refreshed(c)}
 
     new = tom.unloaded_tables(c)
-    if new:   # Desktop's Refresh button does nothing at all while a new table has no data
+    if new:
         done["loadedNewTables"] = new
-        return through_engine()
+    first = through_engine()   # Desktop's button often ignores the click, so the data is loaded directly
+    if first["refreshed"] or not _NEEDS_DESKTOP.search(" ".join(first["messages"])):
+        if not first["refreshed"] and new:
+            first["notLoaded"] = first.pop("loadedNewTables")
+        return first
+    done.pop("loadedNewTables", None)
+    failed = {**done, "refreshed": False, "messages": first["messages"], "note": "A data source needs a sign-in or a "
+              "privacy setting that only the user can give: ask them to press Refresh in Power BI Desktop (or Transform "
+              "data > Data source settings), then refresh again."}
     before = tom.max_refreshed(c)
     clicked = time.time()
     seen_dialog = False
     try:
         desktop.click_ribbon(report or c.label, ("Refresh",), tab="Home")
-    except Exception as e:   # ribbon not reachable: refresh through the engine instead
-        log.warning("Refresh button failed (%s); using TMSL refresh", e)
-        return through_engine()
+    except Exception as e:
+        log.warning("Refresh button failed: %s", e)
+        return failed
     while time.time() - started < timeout_seconds:
         time.sleep(1)
         try:
@@ -907,8 +920,7 @@ def refresh_data(report: Optional[str] = None, timeout_seconds: int = 900) -> di
             except Exception:
                 seen_dialog = True   # cannot tell: wait as long as asked
             if not seen_dialog and time.time() - clicked > REFRESH_START_S:
-                log.warning("Desktop ignored the Refresh button; using TMSL refresh")
-                return through_engine()
+                return failed
     popups = desktop.dismiss_popups(report or c.label)
     try:
         dialogs = [w for w in desktop.list_windows(report or c.label) if not w["main"] or w.get("notices")]
