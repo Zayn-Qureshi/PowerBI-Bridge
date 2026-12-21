@@ -1002,6 +1002,13 @@ def clear_cache(conn: Connection) -> None:
                     f"<Object><DatabaseID>{db_id}</DatabaseID></Object></ClearCache>")
 
 
+def unloaded_tables(conn: Connection) -> list[str]:
+    """Power Query tables that never got data (just created). Desktop's Refresh button skips them."""
+    with conn.model() as (_db, model):
+        return [str(t.Name) for t in model.Tables
+                if any(str(p.SourceType) == "M" and str(p.State) == "NoData" for p in t.Partitions)]
+
+
 def max_refreshed(conn: Connection) -> Optional[str]:
     with conn.model() as (_db, model):
         best = None

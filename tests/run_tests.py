@@ -769,6 +769,104 @@ def t_snapshot(tmp: Path):
         pass
 
 
+@test("refresh: reopens after an in-place reload, loads new tables, never waits on an ignored button")
+def t_refresh(tmp: Path):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from pbi_bridge import desktop, server as s, tom
+
+    log: list = []
+    inst = {"pid": 71, "port": 7100, "report": "Fake", "hwnd": 1}
+    stamp = {"v": 1}
+    new_tables: list = []
+
+    class Conn:
+        port, label = 7100, "Fake"
+
+        @contextmanager
+        def model(self):
+            yield None, None
+
+    def engine(c, tables=None, kind="full"):
+        log.append("engine")
+        new_tables.clear()
+        return {"ok": True, "messages": []}
+
+    def reopen(path=None):
+        log.append("open")
+        desktop.RELOADED.discard(71)
+        s.S.conn = Conn()
+        return {"opened": "Fake"}
+
+    def click(*a, **k):
+        log.append("click")
+        stamp["v"] += click.works
+
+    fakes = [(desktop, "list_instances", lambda: [inst]), (desktop, "bridge_available", lambda pid: True),
+             (desktop, "app_state", lambda pid: {"currentFilePath": "x.pbip", "hasUnsavedChanges": False}),
+             (desktop, "close_report", lambda *a, **k: log.append(("close", k.get("save_first")))),
+             (desktop, "list_windows", lambda r=None: [{"title": "Fake", "main": True}]),
+             (desktop, "click_ribbon", click), (s, "open_report", reopen), (s, "REFRESH_START_S", 1), (s, "_conn", lambda: s.S.conn),
+             (tom, "refresh_model", engine), (tom, "unloaded_tables", lambda c: list(new_tables)),
+             (tom, "max_refreshed", lambda c: stamp["v"]), (tom, "mark_unsaved", lambda *a: log.append("unsaved"))]
+    keep = [(o, n, getattr(o, n)) for o, n, _ in fakes]
+    conn, project = s.S.conn, s.S.project
+    try:
+        for o, n, v in fakes:
+            setattr(o, n, v)
+        s.S.conn = Conn()
+        click.works = 1
+        r = s.refresh_data(timeout_seconds=10)
+        assert r["refreshed"] and log == ["click"] and "reopened" not in r, (r, log)
+        log.clear()
+        desktop.RELOADED.add(71)                      # reloaded in place: saved, reopened, then refreshed
+        r = s.refresh_data(timeout_seconds=10)
+        assert r["refreshed"] and r["reopened"] and log == [("close", True), "open", "click"], (r, log)
+        assert s.S.project is project
+        log.clear()
+        new_tables.append("New")                      # a new table: the button would do nothing
+        r = s.refresh_data(timeout_seconds=10)
+        assert r["refreshed"] and r["loadedNewTables"] == ["New"] and log == ["engine", "unsaved"], (r, log)
+        log.clear()
+        click.works = 0                               # the button is ignored: the engine is used, no long wait
+        t0 = time.time()
+        r = s.refresh_data(timeout_seconds=60)
+        assert r["refreshed"] and log == ["click", "engine", "unsaved"] and time.time() - t0 < 10, (r, log)
+    finally:
+        for o, n, v in keep:
+            setattr(o, n, v)
+        s.S.conn, s.S.project = conn, project
+        desktop.RELOADED.discard(71)
+        s.S.unsaved_model.pop(71, None)
+
+    # how an open report picks up an edit: measures alone reload in place, any other object reopens
+    base = frozenset({("table", "Sales"), ("measure", "Sales", "A")})
+    now = {"v": base}
+    log.clear()
+    fakes = [(desktop, "bridge_available", lambda pid: True), (tom, "structure", lambda c: now["v"]),
+             (desktop, "app_state", lambda pid: {"hasUnsavedChanges": True}),
+             (desktop, "save", lambda *a, **k: log.append("save") or {}),
+             (desktop, "close_report", lambda *a, **k: log.append("close"))]
+    keep = [(o, n, getattr(o, n)) for o, n, _ in fakes]
+    p = SimpleNamespace(pbip=tmp / "x.pbip", name="Fake")
+    try:
+        for o, n, v in fakes:
+            setattr(o, n, v)
+        s.S.conn, s.S.baseline[71] = Conn(), base
+        now["v"] = frozenset({("table", "Sales"), ("measure", "Sales", "B")})
+        assert s._live_prepare(p, inst)["mode"] == "reload" and log == ["save"], log
+        for extra in (("column", "Sales", "C"), ("table", "T"), ("relationship", "r"), ("role", "x")):
+            now["v"] = base | {extra}
+            s.S.conn = Conn()
+            assert s._live_prepare(p, inst)["mode"] == "reopen", extra
+    finally:
+        for o, n, v in keep:
+            setattr(o, n, v)
+        s.S.conn = conn
+        s.S.baseline.pop(71, None)
+        s.S.synced.pop(71, None)
+
+
 @test("check for updates: version compare, newer / latest / offline (no network used)")
 def t_update(tmp: Path):
     from pbi_bridge import update as u
@@ -813,6 +911,7 @@ def main() -> int:
         t_fixes(tmp, copy)
         t_lane(tmp, copy)
         t_snapshot(tmp)
+        t_refresh(tmp)
         t_update(tmp)
         if "--live" in sys.argv:
             try:

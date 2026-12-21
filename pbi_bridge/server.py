@@ -267,13 +267,14 @@ def _remember_load(inst: dict) -> None:
         log.warning("model structure not read: %s", e)
         S.baseline.pop(pid, None)
     S.synced[pid] = time.time()
+    desktop.RELOADED.discard(pid)
 
 
 def _live_prepare(p: rpt.ReportProject, inst: dict) -> dict:
     """Before editing the files of a report that is open. Decides how Desktop will pick up the edit:
     - 'reload' (a few seconds, Desktop stays open): Desktop's unsaved work is saved first, so nothing is lost;
-    - 'reopen': when Desktop cannot reload (no bridge, or model objects were added/removed since it loaded the
-      files): it is saved (confirmed on disk) and closed now, and opened again after the edit."""
+    - 'reopen': when Desktop cannot reload (no bridge, or model objects other than measures were added/removed since
+      it loaded the files): it is saved (confirmed on disk) and closed now, and opened again after the edit."""
     pid = inst["pid"]
     why = None
     if not desktop.bridge_available(pid):
@@ -285,7 +286,7 @@ def _live_prepare(p: rpt.ReportProject, inst: dict) -> dict:
         except Exception:
             now = None
         if base is not None and now is not None:
-            if now != base:
+            if any(x[0] != "measure" for x in now ^ base):   # measures alone survive a reload
                 added = sorted(" ".join(x[1:]) for x in now - base)[:5]
                 gone = sorted(" ".join(x[1:]) for x in base - now)[:5]
                 why = ("model objects were added or removed since Desktop loaded the files "
@@ -682,8 +683,13 @@ def create_relationship(from_table: str, from_column: str, to_table: str, to_col
     """Create a relationship. Usual case: from = fact table (many side), to = dimension (one side).
     cardinality: many-to-one | one-to-one | many-to-many | one-to-many. cross_filter: single | both."""
     snap = _snapshot("relationship")
-    return {"relationship": tom.create_relationship(_conn(), from_table, from_column, to_table, to_column, cardinality, cross_filter, active),
-            "snapshot": snap}
+    out = {"relationship": tom.create_relationship(_conn(), from_table, from_column, to_table, to_column, cardinality, cross_filter, active),
+           "snapshot": snap}
+    # a new relationship cannot be used in queries until the engine has calculated it
+    err = tom.calculate_table(_conn(), from_table)
+    if err:
+        out["warning"] = f"Created, but not usable until calculated: {err}. Run desktop(action='refresh')."
+    return out
 
 
 @mcp.tool()
@@ -833,34 +839,82 @@ def save_report(report: Optional[str] = None) -> dict:
             **({"note": r["note"]} if r.get("note") else {})}
 
 
+REFRESH_START_S = 30   # Desktop shows its refresh dialog within seconds; none by now means the click did nothing
+
+
 @mcp.tool()
 def refresh_data(report: Optional[str] = None, timeout_seconds: int = 900) -> dict:
-    """Press Refresh in Power BI Desktop and wait until the data has reloaded."""
-    c = _conn()
-    before = tom.max_refreshed(c)
+    """Press Refresh in Power BI Desktop and wait until the data has reloaded. If the report's files were reloaded
+    in place since it opened (Desktop cannot refresh after that), it is saved and reopened first."""
+    if report:
+        inst = desktop.find_instance(report)
+        c = _conn_for(inst)
+    else:
+        c = _conn()
+        inst = next((i for i in desktop.list_instances() if i["port"] == c.port), None)
     started = time.time()
+    done: dict = {}
+    if inst and inst["pid"] in desktop.RELOADED:
+        path = (desktop.app_state(inst["pid"]) or {}).get("currentFilePath")
+        if not path:
+            return {"refreshed": False, "note": "Desktop cannot refresh after its files were reloaded, and its file path "
+                    "could not be read: save, close and open the report, then refresh."}
+        project = S.project
+        desktop.close_report(_ref(inst), save_first=True)   # a failed save stops here, nothing lost
+        S.conn = None
+        try:
+            open_report(path)
+        finally:
+            S.project = project or S.project
+        c = _conn()
+        done["reopened"] = "Desktop cannot refresh after an in-place reload, so the report was saved and reopened first"
+
+    def through_engine() -> dict:
+        r = tom.refresh_model(c)
+        if r["ok"]:   # Desktop does not count data loaded this way as unsaved: without this a save leaves it out
+            with c.model() as (_db, model):
+                tom.mark_unsaved(model, c.port)
+            pid = S.port_pid.get(c.port)
+            if pid:
+                S.unsaved_model[pid] = True
+        return {"refreshed": r["ok"], **done, "via": "engine (TMSL)", "seconds": round(time.time() - started),
+                "messages": r["messages"], "lastRefresh": tom.max_refreshed(c)}
+
+    new = tom.unloaded_tables(c)
+    if new:   # Desktop's Refresh button does nothing at all while a new table has no data
+        done["loadedNewTables"] = new
+        return through_engine()
+    before = tom.max_refreshed(c)
+    clicked = time.time()
+    seen_dialog = False
     try:
         desktop.click_ribbon(report or c.label, ("Refresh",), tab="Home")
     except Exception as e:   # ribbon not reachable: refresh through the engine instead
         log.warning("Refresh button failed (%s); using TMSL refresh", e)
-        r = tom.refresh_model(c)
-        return {"refreshed": r["ok"], "via": "engine (TMSL)", "seconds": round(time.time() - started),
-                "messages": r["messages"], "lastRefresh": tom.max_refreshed(c)}
+        return through_engine()
     while time.time() - started < timeout_seconds:
-        time.sleep(3)
+        time.sleep(1)
         try:
             after = tom.max_refreshed(c)
         except Exception:
-            continue
+            after = None
         if after and after != before:
             time.sleep(2)
-            return {"refreshed": True, "seconds": round(time.time() - started), "lastRefresh": after}
+            return {"refreshed": True, **done, "seconds": round(time.time() - started), "lastRefresh": after}
+        if not seen_dialog:
+            try:
+                seen_dialog = any(not w["main"] for w in desktop.list_windows(report or c.label))
+            except Exception:
+                seen_dialog = True   # cannot tell: wait as long as asked
+            if not seen_dialog and time.time() - clicked > REFRESH_START_S:
+                log.warning("Desktop ignored the Refresh button; using TMSL refresh")
+                return through_engine()
     popups = desktop.dismiss_popups(report or c.label)
     try:
         dialogs = [w for w in desktop.list_windows(report or c.label) if not w["main"] or w.get("notices")]
     except Exception:
         dialogs = []
-    return {"refreshed": False, "dismissed": popups, "waiting": dialogs, "note": "No refresh detected yet. A dialog (credentials or an error) may be waiting in Desktop: take a screenshot."}
+    return {"refreshed": False, **done, "dismissed": popups, "waiting": dialogs, "note": "No refresh detected yet. A dialog (credentials or an error) may be waiting in Desktop: take a screenshot."}
 
 
 @mcp.tool()

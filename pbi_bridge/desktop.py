@@ -693,6 +693,11 @@ def save(report: Optional[str] = None, project_dir: Optional[str] = None, timeou
                        "Answer it in Desktop, then save again.")
 
 
+# Desktop windows (pid) whose files were reloaded in place since they opened. Desktop 2.161 loses its data-loading
+# session with such a reload ("Could not find a PackageSession"): Refresh does nothing until the report is reopened.
+RELOADED: set[int] = set()
+
+
 def reload_files(report: Optional[str] = None, model: bool = False, wait_canvas: float = 45.0) -> dict:
     """Load the project's files again in the open Desktop, without closing it (Desktop Bridge).
     model=False reloads the report only and keeps unsaved model changes; model=True also re-applies the model
@@ -702,6 +707,7 @@ def reload_files(report: Optional[str] = None, model: bool = False, wait_canvas:
     t = time.time()
     with keep_user_focus(inst["pid"], inst["hwnd"]):
         bridge_call(inst["pid"], "file.reload/v1", {"args": {"reloadModelDefinition": bool(model)}}, timeout=180)
+        RELOADED.add(inst["pid"])
         app_state(inst["pid"])   # returns once Desktop accepts operations again
         end = time.time() + wait_canvas
         ready = False
