@@ -769,6 +769,141 @@ def t_snapshot(tmp: Path):
         pass
 
 
+def fails(tool: str, args: dict) -> str:
+    try:
+        r = call(tool, args)
+    except Exception as e:
+        return str(e)
+    raise AssertionError(f"{tool}({args}) should have been refused: {str(r)[:200]}")
+
+
+@test("a report edit that breaks Microsoft's format is undone; problems from before never block an edit")
+def t_schema_undo(tmp: Path, copy: Path):
+    import json
+    import shutil
+    from pbi_bridge import report as rpt, server as s
+
+    root = tmp / "schema"
+    shutil.copytree(copy.parent, root, ignore=shutil.ignore_patterns(".bridge_backups", "schema", ".git"))
+    call("project", {"action": "set", "pbip_path": str(root / copy.name)})
+    p = s.S.project
+    page = p._page_display(p._pages_meta()["pageOrder"][0])
+    snap = lambda: {f.relative_to(p.definition).as_posix(): f.read_bytes() for f in p.definition.rglob("*") if f.is_file()}  # noqa: E731
+    vis = call_json("visual", {"action": "list", "page": page})
+    name = next(v["name"] for v in vis if v["type"] not in ("textbox", "slicer"))
+    good = p.get_visual_json(page, name)
+    bad = json.loads(json.dumps(good))
+    bad["position"]["x"] = "left"
+
+    was, points = snap(), p.list_backups()
+    err = fails("visual", {"action": "set_json", "page": page, "visual": name, "visual_json": bad})
+    assert "[SCHEMA_INVALID]" in err and "position/x" in err and "undone" in err, err
+    assert snap() == was and p.list_backups() == points, "a refused edit must leave nothing behind"
+
+    # in a batch: the bad step is undone, the good one stays
+    r = call_json("edit_report", {"stop_on_error": False, "reopen": False, "steps": [
+        {"tool": "visual", "action": "set_json", "args": {"page": page, "visual": name, "visual_json": bad}},
+        {"tool": "page", "action": "add", "args": {"display_name": "Kept"}}]})
+    assert [x["ok"] for x in r["steps"]] == [False, True] and "SCHEMA_INVALID" in r["steps"][0]["error"], r
+    assert p.get_visual_json(page, name) == good and "Kept" in str(p.summary())
+
+    # a problem that was there before does not block other edits, nor a copy of that page; a second one does
+    vf = next(p.definition.rglob(f"{name}/visual.json"))
+    vf.write_text(json.dumps(bad), encoding="utf-8")
+    r = call_json("visual", {"action": "move", "page": page, "visual": name, "y": 40})
+    assert r["ok"], r
+    r = call_json("page", {"action": "duplicate", "page": page, "new_display_name": "Copy"})
+    assert r["ok"], r
+    worse = json.loads(vf.read_text(encoding="utf-8"))
+    worse["position"]["height"] = "tall"
+    err = fails("visual", {"action": "set_json", "page": page, "visual": name, "visual_json": worse})
+    assert "[SCHEMA_INVALID]" in err, err
+
+    # offline: the edit goes through and says the check was skipped
+    keep = rpt._load_schema, dict(rpt._VALIDATORS), rpt._NO_FETCH_UNTIL
+    def offline(*a, **k):
+        raise OSError("no network")
+    try:
+        rpt._load_schema = offline
+        rpt._VALIDATORS.clear()
+        r = call_json("page", {"action": "add", "display_name": "Offline"})
+        assert r["ok"] and "skipped" in r["schemaCheck"], r
+    finally:
+        rpt._load_schema, rpt._NO_FETCH_UNTIL = keep[0], keep[2]
+        rpt._VALIDATORS.clear()
+    call("project", {"action": "set", "pbip_path": str(copy)})
+
+
+@test("safe mode: looking works, every change is refused, a damaged settings file keeps it on")
+def t_safe(tmp: Path, copy: Path):
+    from pbi_bridge import settings, tom, tools
+
+    keep = settings.FILE, settings.OVERRIDE
+    page = "1"
+    try:
+        settings.FILE, settings.OVERRIDE = tmp / "settings.json", None
+        assert settings.safe_mode() is False
+        assert settings.set_safe_mode(True) is True and settings.safe_mode()
+        was = {f: f.read_bytes() for f in copy.parent.rglob("*") if f.is_file()}
+        assert call_json("page", {"action": "list"}) and call_json("visual", {"action": "list", "page": page})
+        assert "safeMode" in call_json("status", {})
+        for tool, args in (("page", {"action": "add", "display_name": "X"}), ("desktop", {"action": "save"}),
+                           ("desktop", {"action": "refresh"}), ("backup", {"action": "undo", "point": "x"}),
+                           ("measure", {"action": "create", "table": "T", "name": "M", "expression": "1"}),
+                           ("model", {"action": "tmsl", "tmsl": "{}"}), ("edit_report", {"steps": []}),
+                           ("desktop", {"action": "close", "force": True}),
+                           ("performance_audit", {"page": "1", "animation_visuals": ["x"]})):
+            err = fails(tool, args)
+            assert "[SAFE_MODE]" in err and "Safe mode" in err, (tool, args, err)
+        assert {f: f.read_bytes() for f in copy.parent.rglob("*") if f.is_file()} == was
+        # every tool is either listed as read-only or refused
+        for name, fn in tools.ORIGINALS.items():
+            if name not in tools.READ_ONLY:
+                try:
+                    fn()
+                    raise AssertionError(f"{name} ran in safe mode")
+                except ValueError as e:
+                    assert "SAFE_MODE" in str(e), (name, e)
+        for q in ("EVALUATE Sales", " -- note\n/* x */ define measure Sales[a]=1 EVALUATE Sales", "select * from $SYSTEM.X"):
+            assert tom._READS.match(q), q
+        for q in ('{"delete": {}}', "<Batch/>", "-- EVALUATE\n{}", "/* SELECT */ <Alter/>", "ALTER CUBE", "EVALUATEX"):
+            assert not tom._READS.match(q), q
+        # a command sent as a query never reaches the engine, in safe mode or not (it would change the model)
+        c, alive = object.__new__(tom.Connection), tom.port_alive
+        c.port = 1
+        tom.port_alive = lambda port: True
+        try:
+            for on, code in ((True, "SAFE_MODE"), (False, "BAD_QUERY"), (True, "SAFE_MODE")):
+                settings.set_safe_mode(on)
+                try:
+                    c._query_once("", '{"delete": {}}', 1)
+                    raise AssertionError("a command ran as a query")
+                except tom.ModelError as e:
+                    assert code in str(e), e
+        finally:
+            tom.port_alive = alive
+        settings.FILE.write_text("{broken", encoding="utf-8")
+        assert settings.safe_mode() is True
+        assert settings.set_safe_mode(False) is False
+        call("project", {"action": "set", "pbip_path": str(copy)})
+    finally:
+        settings.FILE, settings.OVERRIDE = keep
+
+
+@test("text that looks like JSON reaches the tool as text (TMSL)")
+def t_json_text(tmp: Path):
+    from pbi_bridge import server as s, tools
+    got = []
+    keep = tools.ORIGINALS["execute_tmsl"]
+    try:
+        tools.ORIGINALS["execute_tmsl"] = lambda tmsl: got.append(tmsl) or {"ok": True}
+        call("model", {"action": "tmsl", "tmsl": '{"refresh": {"type": "full"}}'})
+    finally:
+        tools.ORIGINALS["execute_tmsl"] = keep
+    assert got == ['{"refresh": {"type": "full"}}'], got
+    assert s.mcp
+
+
 @test("refresh: reopens after an in-place reload, loads new tables, never waits on an ignored button")
 def t_refresh(tmp: Path):
     from contextlib import contextmanager
@@ -929,6 +1064,9 @@ def main() -> int:
         t_lane(tmp, copy)
         t_snapshot(tmp)
         t_refresh(tmp)
+        t_json_text(tmp)
+        t_schema_undo(tmp, copy)
+        t_safe(tmp, copy)
         t_update(tmp)
         if "--live" in sys.argv:
             try:

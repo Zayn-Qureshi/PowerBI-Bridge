@@ -23,6 +23,7 @@ from mcp.server.fastmcp import FastMCP, Image
 
 from . import desktop
 from . import report as rpt
+from . import settings
 from . import tom
 
 logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -222,6 +223,11 @@ def _release_lock() -> None:
 atexit.register(_release_lock)
 
 
+def tools_safe_note() -> str:
+    from .tools import SAFE_NOTE
+    return SAFE_NOTE
+
+
 def _open_instance(p: rpt.ReportProject) -> Optional[dict]:
     """The Desktop window that has this project open, or None. With the Desktop bridge the match is by file path,
     so a different report that happens to have the same name does not count."""
@@ -383,6 +389,12 @@ def _resolver(p: rpt.ReportProject):
 
 
 def _after_edit(p: rpt.ReportProject, backup_id: str, fields: dict) -> dict:
+    bad, skipped = p.new_schema_problems(backup_id)
+    if bad:   # the caller's clean-up (undo_failed_edit, or edit_report for its step) puts the files back
+        raise rpt.ReportError("SCHEMA_INVALID: the edit was undone, because the result breaks Microsoft's report "
+                              "format and Power BI Desktop may refuse to open it: " + "; ".join(bad))
+    if skipped:
+        fields = {**fields, "schemaCheck": f"skipped ({skipped})"}
     if not S.batch:
         S.edit = None   # the edit went through: from here on it is undone with backup(action='undo'), not here
     check = p.validate(fetch_schemas=False)
@@ -422,6 +434,8 @@ def status() -> dict:
         "connectedTo": S.conn.label if S.conn else None,
         "project": str(S.project.pbip) if S.project else None,
     }
+    if settings.safe_mode():
+        out["safeMode"] = tools_safe_note()
     try:
         from . import compat
         c = compat.assess()

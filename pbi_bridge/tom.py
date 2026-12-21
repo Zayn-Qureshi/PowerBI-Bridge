@@ -7,6 +7,7 @@ The DLLs go in ../lib: get_libs.py downloads them from nuget.org.
 from __future__ import annotations
 
 import json
+import re
 import sys
 import time
 import uuid
@@ -14,6 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
+from . import settings
 from .paths import LIB_DIR
 _LOADED = False
 T: Any = None        # Microsoft.AnalysisServices.Tabular
@@ -84,6 +86,8 @@ _TRANSIENT = ("forcibly closed", "transport", "timed out", "timeout", "connectio
               "existing connection", "socket", "unable to read data", "pipe", "the peer", "server is busy",
               "operation was cancelled", "connection reset")
 RETRY_DELAYS = (0.5, 1.0, 2.0)
+# a query, after any comments
+_READS = re.compile(r"(\s|--[^\n]*(\n|$)|//[^\n]*(\n|$)|/\*.*?\*/)*(EVALUATE|DEFINE|SELECT|WITH)\b", re.I | re.S)
 
 
 def is_transient(e: BaseException) -> bool:
@@ -222,6 +226,12 @@ class Connection:
     def _query_once(self, cs: str, dax: str, max_rows: int) -> dict:
         if not port_alive(self.port):
             raise self._gone()
+        if not _READS.match(dax):   # the engine also runs commands sent as a query: a change with no undo point
+            if settings.safe_mode():
+                raise ModelError("SAFE_MODE: PowerBI-Bridge is in safe mode (read-only): only queries that start with "
+                                 "EVALUATE, DEFINE or SELECT are allowed.")
+            raise ModelError("BAD_QUERY: a query starts with EVALUATE, DEFINE or SELECT. Commands that change the "
+                             "model go through model(action='tmsl'), which can be undone.")
         conn = A.AdomdConnection(cs)
         started = time.perf_counter()
         try:

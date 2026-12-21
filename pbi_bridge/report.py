@@ -549,6 +549,39 @@ class ReportProject:
             return any(hashlib.sha1(now[k].read_bytes()).hexdigest() != h for k, h in manifest.items())
         return False
 
+    def new_schema_problems(self, backup_id: str) -> tuple[list[str], Optional[str]]:
+        """Problems against Microsoft's schemas that the edit since this backup brought in, and why the check was
+        skipped (or None). Only changed files are checked, and a file that already had problems only counts when it
+        got more of them: what was wrong before must never block an edit."""
+        global _NO_FETCH_UNTIL
+        src = self.backup_root / backup_id / "definition"
+        timeout = 5.0 if time.time() >= _NO_FETCH_UNTIL else 0.001
+        problems: list[str] = []
+        known: Optional[set[str]] = None
+        try:
+            for f in sorted(self.definition.rglob("*.json")):
+                rel = f.relative_to(self.definition)
+                old = src / rel
+                if old.is_file() and old.read_bytes() == f.read_bytes():
+                    continue
+                errs = _schema_errors(read_json(f), timeout)
+                if not errs:
+                    continue
+                if old.is_file():
+                    if len(errs) <= len(_schema_errors(read_json(old), timeout) or []):
+                        continue
+                else:   # a new file, e.g. a copy of a visual that had the same problem before
+                    if known is None:
+                        known = {e.message for o in src.rglob("*.json") for e in _schema_errors(read_json(o), timeout) or []}
+                    errs = [e for e in errs if e.message not in known]
+                problems += [_schema_text(rel.as_posix(), e) for e in errs[:3]]
+        except Exception as e:   # noqa: BLE001  (offline, or a schema this version cannot read)
+            _VALIDATORS.clear()   # one may hold a schema part that could not be downloaded
+            if timeout > 1:
+                _NO_FETCH_UNTIL = time.time() + 600
+            return [], f"{type(e).__name__}: {str(e)[:120]}"
+        return problems[:10], None
+
     def drop_backup(self, backup_id: str) -> None:
         """Forget a backup taken for an edit that then failed (and was undone): it is not an undo point."""
         shutil.rmtree(self.backup_root / backup_id, ignore_errors=True)
@@ -1425,52 +1458,63 @@ def _visual_title(d: dict) -> str:
 _SCHEMA_CACHE: dict[str, dict] = {}
 
 
-def _schema_validate(definition: Path) -> tuple[int, list[str]]:
-    import urllib.request
+_VALIDATORS: dict = {}
+_NO_FETCH_UNTIL = 0.0   # after a failed download (offline), edits do not try again for a while
 
-    import jsonschema
+
+def _load_schema(url: str, timeout: float = 15) -> dict:
+    """One of Microsoft's published schemas: from memory, the cache folder, or downloaded once."""
+    import urllib.request
 
     from .paths import DATA
 
+    if url in _SCHEMA_CACHE:
+        return _SCHEMA_CACHE[url]
     cache_dir = DATA / "schema_cache"
     cache_dir.mkdir(exist_ok=True)
+    fn = cache_dir / re.sub(r"[^A-Za-z0-9.]+", "_", url.split("json-schemas/")[-1])
+    if fn.is_file():
+        data = json.loads(fn.read_text(encoding="utf-8"))
+    else:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8-sig"))
+        fn.write_text(json.dumps(data), encoding="utf-8")
+    _SCHEMA_CACHE[url] = data
+    return data
 
-    def load(url: str) -> dict:
-        if url in _SCHEMA_CACHE:
-            return _SCHEMA_CACHE[url]
-        fn = cache_dir / re.sub(r"[^A-Za-z0-9.]+", "_", url.split("json-schemas/")[-1])
-        if fn.is_file():
-            data = json.loads(fn.read_text(encoding="utf-8"))
-        else:
-            with urllib.request.urlopen(url, timeout=15) as r:
-                data = json.loads(r.read().decode("utf-8-sig"))
-            fn.write_text(json.dumps(data), encoding="utf-8")
-        _SCHEMA_CACHE[url] = data
-        return data
 
+def _schema_errors(d: Any, timeout: float = 15) -> Optional[list]:
+    """The schema errors of one report file (parsed). None: it names no Microsoft schema."""
+    import jsonschema
+
+    url = d.get("$schema") if isinstance(d, dict) else None
+    if not url or "developer.microsoft.com/json-schemas" not in url:
+        return None
+    if url not in _VALIDATORS:
+        schema = _load_schema(url, timeout)
+        cls = jsonschema.validators.validator_for(schema)
+        try:
+            from referencing import Registry, Resource
+            _VALIDATORS[url] = cls(schema, registry=Registry(
+                retrieve=lambda uri: Resource.from_contents(_load_schema(uri, timeout))))
+        except ImportError:
+            _VALIDATORS[url] = cls(schema)
+    return sorted(_VALIDATORS[url].iter_errors(d), key=lambda e: [str(x) for x in e.path])
+
+
+def _schema_text(rel: Any, e: Any) -> str:
+    return f"{rel} at {'/'.join(str(p) for p in e.path) or '(root)'}: {e.message[:200]}"
+
+
+def _schema_validate(definition: Path) -> tuple[int, list[str]]:
     problems = []
     checked = 0
     for f in definition.rglob("*.json"):
-        d = read_json(f)
-        url = d.get("$schema") if isinstance(d, dict) else None
-        if not url or "developer.microsoft.com/json-schemas" not in url:
+        errs = _schema_errors(read_json(f))
+        if errs is None:
             continue
-        schema = load(url)
-        try:
-            from referencing import Registry, Resource
-
-            def retrieve(uri: str):
-                return Resource.from_contents(load(uri))
-
-            validator_cls = jsonschema.validators.validator_for(schema)
-            validator = validator_cls(schema, registry=Registry(retrieve=retrieve))
-        except ImportError:
-            validator = jsonschema.validators.validator_for(schema)(schema)
-        errs = sorted(validator.iter_errors(d), key=lambda e: list(e.path))
         checked += 1
-        for e in errs[:3]:
-            loc = "/".join(str(p) for p in e.path)
-            problems.append(f"{f.relative_to(definition.parent)} at {loc or '(root)'}: {e.message[:200]}")
+        problems += [_schema_text(f.relative_to(definition.parent), e) for e in errs[:3]]
     return checked, problems
 
 

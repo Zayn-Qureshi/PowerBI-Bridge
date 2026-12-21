@@ -10,6 +10,7 @@ model_snapshots/
 schema_cache/
 compat_check.json
 compat_check.tmp
+settings.json
 .pbi-bridge.lock
 .bridge_backups/
 

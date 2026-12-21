@@ -86,7 +86,12 @@ async function overview(m){
   m.innerHTML=`<h1>Overview</h1><p class="sub">Connects AI apps (Claude, Codex, Antigravity, Cursor, VS Code, ...) to Power BI Desktop on this PC.</p>
   <div id="inst"></div><div id="upd"></div>
   <div class="grid" id="stats">${loading("Checking this PC...")}</div>
-  <div class="row"><button class="btn primary" id="addall">Add to all apps found</button><button class="btn" id="rd">Open the guide</button><button class="btn" id="cu">Check for updates</button></div>`;
+  <div class="row"><button class="btn primary" id="addall">Add to all apps found</button><button class="btn" id="rd">Open the guide</button><button class="btn" id="cu">Check for updates</button></div>
+  <div class="card row" style="margin-top:18px"><div><b>Safe mode</b> <span id="smp"></span><div class="muted small">When on, AI apps can look at and check your reports but cannot change, save or refresh them. Works at once, no restart needed.</div></div>
+    <span class="spacer"></span><button class="btn" id="sm" disabled>...</button></div>`;
+  const sm=on=>{const b=$("#sm");if(!b)return;b.disabled=false;b.textContent=on?"Turn off":"Turn on";$("#smp").innerHTML=on?'<span class="pill ok">On</span>':'<span class="pill off">Off</span>';
+    b.onclick=async()=>{sm(await call("set_safe_mode",!on));toast(on?"Safe mode is off: AI apps can edit again.":"Safe mode is on: AI apps can only look.")}};
+  call("safe_mode").then(sm).catch(()=>{});
   $("#rd").onclick=()=>call("open_readme");
   $("#cu").onclick=async e=>{const b=e.currentTarget;busy(b,1);try{const u=await call("check_update");
     if(u.error){toast(u.error,true);return}

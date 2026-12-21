@@ -118,6 +118,18 @@ Windows SmartScreen or antivirus may warn about the unsigned exe on first start;
 | `pbi_bridge/report.py` | PBIR report files: pages, visuals, filters, backups, validation |
 | `pbi_bridge/desktop.py` | Desktop window: find/open/save/close, popups, canvas location, Desktop Bridge (reload, snapshots), window capture (PrintWindow), clicks |
 
+## New in 1.4.0
+
+- **Automatic undo:** if an edit would break Microsoft's report format, it is undone at once and the AI is told what
+  was wrong (`[SCHEMA_INVALID]`). Problems that were already in the report never block an edit. Without internet the
+  check can be skipped; the result then says so.
+- **Safe mode:** AI apps can look at and check your reports but not change, save or refresh them. Turn it on in the
+  PowerBI-Bridge window > Overview, or with `PowerBI-Bridge.exe --safe-mode on`. It works at once, no restart needed.
+  For one AI app only, set `PBI_BRIDGE_SAFE_MODE=1` in that app's MCP settings. It limits PowerBI-Bridge, not what an
+  AI app can do to your files with its own tools.
+- Fixed: TMSL commands sent as JSON text were refused before they ran.
+- Fixed: a command sent as a DAX query could change the model without an undo point. It is now refused.
+
 ## New in 1.3.0
 
 **Refresh works, and is much faster**

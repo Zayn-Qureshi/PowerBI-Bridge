@@ -80,6 +80,18 @@ GROUPS: dict[str, tuple[str, dict[str, str], Optional[str]]] = {
 # shown as they are
 KEEP = ["status", "connect", "doctor", "describe_model", "run_dax_query", "edit_report", "performance_audit"]
 
+# Safe mode (settings.py): only these run. Anything not listed is refused, so a new tool is refused until it is listed.
+READ_ONLY = {
+    "status", "connect", "doctor", "describe_model", "run_dax_query", "performance_audit", "find_projects",
+    "set_project", "open_report", "close_report", "go_to_page", "dismiss_popups", "screenshot_page",
+    "screenshot_visual", "screenshot", "record_gif", "click_slicer", "hover_visual", "click_visual", "validate_dax",
+    "assert_dax", "profile_query", "measure_dependencies", "profile_measures", "profile_table", "get_power_query",
+    "suggest_relationships", "test_role", "list_model_snapshots", "list_pages", "list_visuals", "visual_types",
+    "get_visual_json", "list_filters", "list_saved_state", "list_timeline", "list_backups", "diff_report",
+    "list_custom_visuals", "review_report", "check_data", "check_layout", "validate_report", "lint_image_measures"}
+SAFE_NOTE = ("on: the AI can look at and check reports but not change, save or refresh them. The user turns it off in "
+             "the PowerBI-Bridge window > Overview > Safe mode.")
+
 ORIGINALS: dict[str, Any] = {}           # old tool name -> raw function
 ROUTE: dict[str, tuple[str, str]] = {}   # old tool name -> (tool, action)
 COMBINED: dict[str, Any] = {}            # combined tool name -> dispatcher
@@ -204,6 +216,32 @@ def _make(tool: str, summary: str, actions: dict[str, str], default: Optional[st
     return dispatch
 
 
+def _guard(name: str, fn):
+    """Refuse a tool that changes something while safe mode is on. Our own calls between functions do not pass here."""
+    import functools
+
+    from . import settings
+
+    def refuse(what: str) -> ValueError:
+        return ValueError(f"SAFE_MODE: PowerBI-Bridge is in safe mode (read-only), so {what} is not allowed. "
+                          "Nothing was changed.")
+
+    @functools.wraps(fn)
+    def guarded(*a, **k):
+        if settings.safe_mode():
+            tool, action = ROUTE.get(name, (name, ""))
+            if name not in READ_ONLY:
+                raise refuse(f"{tool}(action='{action}')" if action else tool)
+            if name == "performance_audit" and k.get("animation_visuals"):
+                raise refuse("animation_visuals (it saves and reloads the report)")
+            if name == "close_report":
+                if k.get("force"):
+                    raise refuse("closing with force=True (unsaved changes would be lost)")
+                k["save"] = False   # closes only when nothing is unsaved
+        return fn(*a, **k)
+    return guarded
+
+
 def _with_hints(fn):
     """Outermost wrapper: old tool names in our messages become the new calls."""
     import functools
@@ -228,14 +266,38 @@ def _json_hints(s: str) -> str:
         return s
 
 
+def _keep_text() -> None:
+    """The MCP library turns text that looks like JSON into an object unless the argument is typed plain `str`. Ours
+    are `str or nothing`, so a TMSL command (JSON text) was refused as 'not a string'. Keep text as text for those."""
+    try:
+        from mcp.server.fastmcp.utilities.func_metadata import FuncMetadata
+        orig = FuncMetadata.pre_parse_json
+    except (ImportError, AttributeError):   # an MCP library that works differently: never stop the server for this
+        return
+    if getattr(orig, "_keeps_text", False):
+        return
+
+    def pre_parse_json(self, data):
+        out = orig(self, data)
+        fields = getattr(getattr(self, "arg_model", None), "model_fields", {})
+        for k, v in data.items():
+            f = fields.get(k)
+            if isinstance(v, str) and f is not None and set(typing.get_args(f.annotation)) == {str, type(None)}:
+                out[k] = v
+        return out
+    pre_parse_json._keeps_text = True
+    FuncMetadata.pre_parse_json = pre_parse_json
+
+
 def build(mcp, on_error=None, on_start=None, on_end=None) -> int:
     """Replace the single-purpose tools with the combined ones. Returns the number of tools shown."""
     from . import errors
+    _keep_text()
     tm = mcp._tool_manager
     for name, t in list(tm._tools.items()):
-        ORIGINALS[name] = t.fn
+        ORIGINALS[name] = t.fn = _guard(name, t.fn)
     routed = [o for _, acts, _ in GROUPS.values() for o in acts.values()]
-    missing = set(ORIGINALS) - set(routed) - set(KEEP)
+    missing = (set(ORIGINALS) - set(routed) - set(KEEP)) | (READ_ONLY - set(ORIGINALS))
     twice = {o for o in routed if routed.count(o) > 1}
     if missing or twice or set(routed) - set(ORIGINALS):
         raise RuntimeError(f"tool routes broken: unrouted {missing}, twice {twice}, "

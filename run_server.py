@@ -10,6 +10,7 @@ Flags:
                       claude-code, claude-desktop); without a list: every app found on this PC
   --uninstall [apps]  remove it again
   --uninstall-app     remove PowerBI-Bridge from this PC (what Settings > Apps > Uninstall runs)
+  --safe-mode [on|off]  read-only mode: AI apps can look at and check reports, not change them (no value: show it)
   --panel      open the control panel window (also what a double-click does)
   --serve      run the MCP server even when started from a terminal
   --version    print the version and exit
@@ -107,6 +108,16 @@ if __name__ == "__main__":
         sys.exit(doctor())
     if "--compat-check" in sys.argv:
         sys.exit(compat_check())
+    if "--safe-mode" in sys.argv:
+        from pbi_bridge import settings
+        want = (_apps_after("--safe-mode") or [""])[0]
+        if want not in ("", "on", "off"):
+            print("Use --safe-mode on, --safe-mode off, or --safe-mode to show it.")
+            sys.exit(2)
+        if want:
+            settings.set_safe_mode(want == "on")
+        print("Safe mode is " + ("on" if settings.safe_mode() else "off"))
+        sys.exit(0)
     if "--register" in sys.argv:
         sys.exit(register())
     if "--panel" in sys.argv or ("--serve" not in sys.argv and sys.stdin is not None and sys.stdin.isatty()):

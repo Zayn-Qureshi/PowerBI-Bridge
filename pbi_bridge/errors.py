@@ -7,6 +7,9 @@ import re
 
 # (code, pattern in the error text, next step)
 RULES: list[tuple[str, str, str]] = [
+    ("SAFE_MODE", r"SAFE_MODE",
+     "Tell the user. Only they can turn it off: PowerBI-Bridge window (Start menu) > Overview > Safe mode. Do not make "
+     "the change another way."),
     ("QUERY_TIMEOUT", r"(?i)(xml for analysis request timed out|operation (has been|was) cancel+ed.*time|"
                       r"timeout expired|query timed out)",
      "The query ran longer than the engine allows (tom.QUERY_TIMEOUT seconds). Make it smaller: fewer columns, a "
@@ -41,7 +44,7 @@ RULES: list[tuple[str, str, str]] = [
     ("PROJECT_LOCKED", r"PROJECT_LOCKED", "Another AI app or window is editing this report: finish there, or wait two minutes."),
     ("BAD_ARGUMENTS", r"unexpected keyword argument|missing \d+ required", "Fix the arguments as the message says and retry."),
     ("FILE_LOCKED", r"FILE_LOCKED|being used by another process|Access is denied|PermissionError|WinError 32|WinError 5", "Close other programs using the file (OneDrive sync, editors), then retry."),
-    ("SCHEMA_INVALID", r"schema", "Run validate_report(); roll back with rollback_report(backup) if needed."),
+    ("SCHEMA_INVALID", r"schema", "Fix the values the message names and try again; validate_report() checks the whole report."),
     ("TOOL_MISSING", r"not found on PATH|not installed", "Run doctor() to see what to install."),
     ("WINDOWS_ONLY", r"needs Windows", "PowerBI-Bridge only works on Windows with Power BI Desktop."),
 ]

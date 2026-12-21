@@ -172,6 +172,16 @@ def _how_applied(text: str) -> str:
 
 
 def run_check(say=print) -> dict:
+    """The check below, also when safe mode is on: it only ever edits its own sample report."""
+    from . import settings
+    keep, settings.OVERRIDE = settings.OVERRIDE, False
+    try:
+        return _run_check(say)
+    finally:
+        settings.OVERRIDE = keep
+
+
+def _run_check(say) -> dict:
     """Open a bundled sample report (a copy in a temp folder; never one of the user's reports) and run each layer
     of the bridge the way an AI app does, through the MCP tools. Records the result for this PC's Desktop version.
     Returns {'passed', 'desktop', 'results': [{'step', 'layer', 'ok', 'seconds', 'error'}]}."""

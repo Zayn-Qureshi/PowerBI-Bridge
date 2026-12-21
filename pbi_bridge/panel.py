@@ -58,6 +58,16 @@ class Api:
         return url
 
     @_safe
+    def safe_mode(self):
+        from . import settings
+        return settings.safe_mode()
+
+    @_safe
+    def set_safe_mode(self, on: bool):
+        from . import settings
+        return settings.set_safe_mode(bool(on))
+
+    @_safe
     def install_state(self):
         """Is this copy the installed one? If not, is an up-to-date copy installed?"""
         from .register import INSTALL_DIR, _build_stamp

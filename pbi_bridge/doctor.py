@@ -201,6 +201,9 @@ def run(project=None, instances: Optional[list[dict]] = None, quick: bool = Fals
         with tempfile.NamedTemporaryFile(dir=DATA, delete=True):
             pass
         checks.append(_check("Data folder", OK, str(DATA)))
+        from . import settings
+        checks.append(_check("Safe mode", OK, "on: AI apps can look but not change anything" if settings.safe_mode()
+                             else "off"))
     except Exception as e:
         checks.append(_check("Data folder", FAIL, f"{DATA}: {e}", "Set PBI_BRIDGE_HOME to a writable folder."))
     if instances is None:
