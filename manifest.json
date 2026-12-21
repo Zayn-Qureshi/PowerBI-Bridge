@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "powerbi-bridge",
   "display_name": "PowerBI-Bridge",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Lets Claude control Power BI Desktop: live model, DAX, Power Query, report pages and visuals.",
   "long_description": "Model work (tables, measures, relationships, Power Query, RLS, DAX queries) runs live against the report open in Power BI Desktop. Report work (pages, visuals, slicers, filters, formatting) edits .pbip/PBIR project files with automatic backups. Desktop control: open, save, close, refresh, screenshots. Free Power BI Desktop; Windows only.",
   "author": {
@@ -29,7 +29,7 @@
     },
     {
       "name": "doctor",
-      "description": "Check this PC and the current setup (Power BI Desktop, .NET, engine libraries, open reports, UI language,"
+      "description": "Check this PC and setup (Desktop, .NET, engine libraries, open reports, UI language, scaling, project,"
     },
     {
       "name": "describe_model",
@@ -41,39 +41,39 @@
     },
     {
       "name": "edit_report",
-      "description": "Make several report edits in one round, then validate and (optionally) screenshot a page."
+      "description": "Several report edits in one round, then validate and optionally screenshot a page. An open report stays"
     },
     {
       "name": "performance_audit",
-      "description": "Why a report is slow or heavy, ranked, each with a fix:"
+      "description": "Why a report is slow or heavy, ranked, each with a fix: every visual's query time (cold and warm;"
     },
     {
       "name": "project",
-      "description": "Find Power BI projects (.pbip) on this PC and choose the one report tools work on."
+      "description": "Find .pbip projects and choose the one report tools work on."
     },
     {
       "name": "desktop",
-      "description": "Control the Power BI Desktop window: open, close, save, reload, refresh data, go to a page, click a ribbon button, dismiss popups, close extra windows, publish."
+      "description": "Control the Power BI Desktop window."
     },
     {
       "name": "screenshot",
-      "description": "See the open report: a page (default), one visual, the whole Desktop window, or an animated GIF."
+      "description": "See the open report."
     },
     {
       "name": "interact",
-      "description": "Use the open report like a person: click a slicer item, hover a visual (tooltip), click a visual."
+      "description": "Use the open report like a person (brings Desktop to the front)."
     },
     {
       "name": "dax",
-      "description": "Check and measure DAX: validate an expression, run DAX tests, time a query, measure dependencies, slowest measures."
+      "description": "Check and time DAX."
     },
     {
       "name": "measure",
-      "description": "Create measures (live): a DAX measure, time-intelligence variants, a colour measure for conditional formatting, or set the number format of a measure/column."
+      "description": "Measures (live)."
     },
     {
       "name": "table",
-      "description": "Create and inspect tables (live): calculated, import (Power Query), date table, columns, calculated columns, hierarchies, calculation groups, profile a table's data."
+      "description": "Tables and columns (live)."
     },
     {
       "name": "power_query",
@@ -81,47 +81,47 @@
     },
     {
       "name": "relationship",
-      "description": "Create, change or delete relationships, or get suggestions from the data (live)."
+      "description": "Relationships (live). Delete one with model(action='delete')."
     },
     {
       "name": "role",
-      "description": "Row-level security: create a role, or test a query as that role (live)."
+      "description": "Row-level security (live)."
     },
     {
       "name": "model",
-      "description": "Other model changes (live): set any property, delete an object, run TMSL, list model snapshots (saved before every model edit), write model documentation."
+      "description": "Other model changes (live); a snapshot is saved before every model edit."
     },
     {
       "name": "page",
-      "description": "Report pages (edits the .pbip files; the report must be closed, or use edit_report): list, add, update, delete, duplicate, reorder, background, auto layout, mobile layout."
+      "description": "Report pages (edits the .pbip files; prefer edit_report for several changes)."
     },
     {
       "name": "visual",
-      "description": "Report visuals (edits the .pbip files; the report must be closed, or use edit_report): list, visual types, read/write raw JSON, add, add text box, set or remove fields, change type, move/resize, delete."
+      "description": "Report visuals (edits the .pbip files; prefer edit_report for several changes)."
     },
     {
       "name": "format_visual",
-      "description": "Format a visual (title, colours, labels, legend), colour it by a measure, or style a slicer."
+      "description": "Format visuals (edits the .pbip files)."
     },
     {
       "name": "filter",
-      "description": "Report, page and visual filters, and the slicer/filter state saved in the files (a common cause of 'wrong numbers')."
+      "description": "Filters, and slicer/filter state saved in the files (a common cause of 'wrong numbers')."
     },
     {
       "name": "theme",
-      "description": "Apply a report theme (preset or JSON), or build one from an image."
+      "description": "Report themes."
     },
     {
       "name": "backup",
-      "description": "Undo: 'timeline' lists undo points for report AND model edits together, 'undo' brings both back to one point in one step. Also report-only backups (list, rollback, diff) and git commit."
+      "description": "Undo for report AND model edits, report backups, git commit."
     },
     {
       "name": "custom_visual",
-      "description": "Custom visuals (.pbiviz): list, install, build, build+install+screenshot loop, new project."
+      "description": "Custom visuals (.pbiviz)."
     },
     {
       "name": "check_report",
-      "description": "Check the report: full review (default: layout, design, data issues), 'data' (does every visual show the right numbers: errors, empty visuals and why, values on screen vs the model), layout only, file/schema validation, image measures."
+      "description": "Check the report. Run action='data' before calling report work done."
     }
   ],
   "keywords": [

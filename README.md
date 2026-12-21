@@ -92,7 +92,7 @@ backing the config up (`*.backup-<time>`). Restart the app afterwards.
 | Claude Code (stand-alone CLI) | `claude mcp add --scope user` | only with `--install claude-code`; inside the Claude app it comes from the .mcpb |
 
 **Tools.** 26 tools, most with an `action` (for example `visual(action='add', ...)`), so every app gets everything
-without hitting tool limits, and each chat carries less tool text (about 36,000 characters of tool descriptions).
+without hitting tool limits, and each chat carries less tool text (about 34,000 characters of tool descriptions).
 
 The report must be saved as a Power BI Project (.pbip) with the PBIR format for the report tools.
 Windows SmartScreen or antivirus may warn about the unsigned exe on first start; allow it once.
@@ -117,6 +117,30 @@ Windows SmartScreen or antivirus may warn about the unsigned exe on first start;
 | `pbi_bridge/tom.py` | Live model: connection, model edits, TMSL (`"database": "current"` allowed), refresh, cache clearing |
 | `pbi_bridge/report.py` | PBIR report files: pages, visuals, filters, backups, validation |
 | `pbi_bridge/desktop.py` | Desktop window: find/open/save/close, popups, canvas location, Desktop Bridge (reload, snapshots), window capture (PrintWindow), clicks |
+
+## New in 1.3.0
+
+**Refresh works, and is much faster**
+- In 1.2.0, a refresh after a report edit could wait up to 15 minutes and fail: Power BI Desktop (December 2026) can
+  no longer refresh once its files were reloaded in place. The bridge now saves and reopens the report first.
+- Data is loaded directly instead of through Desktop's Refresh button, which often ignored the click. In our test,
+  changed CSV and Excel files refreshed in about 1 second instead of 33. A missing file is reported at once and the
+  old data is kept.
+- New Power Query tables load, and their data is still there after saving and reopening.
+- Sources that need a sign-in (SQL Server, SharePoint and others): Desktop's own Refresh is pressed so it can ask
+  you. This was not tested with a real sign-in yet.
+- If you press Refresh in Desktop yourself after the AI edited the report and nothing happens: save, close and open
+  the report, or ask the AI to refresh.
+
+**Faster**
+- Screenshots of pages and visuals come from Power BI Desktop's own renderer: about 1.6-2.7 seconds a page, with
+  slicer selections and cross-filters as shown. A minimized Desktop is captured from its window as before.
+- Adding, changing or deleting measures no longer makes the next report edit close and reopen Desktop. Tables,
+  columns, relationships and roles still do.
+- Shorter tool descriptions: about 1,000 fewer tokens per message.
+
+**Fixes**
+- New relationships can be used at once, without a refresh.
 
 ## New in 1.2.0
 
