@@ -834,6 +834,173 @@ def t_schema_undo(tmp: Path, copy: Path):
     call("project", {"action": "set", "pbip_path": str(copy)})
 
 
+class _El:
+    """A stand-in for a Desktop UI element."""
+
+    def __init__(self, kind="Group", name="", cls="", aid="", box=(0, 0, 10, 10), kids=(), **state):
+        from types import SimpleNamespace as NS
+        self.element_info = NS(control_type=kind, name=name, class_name=cls, automation_id=aid)
+        self.box, self.kids, self.up, self.log = box, list(kids), None, []
+        self.on, self.visible, self.enabled, self.takes, self.acts = False, True, True, True, None
+        self.__dict__.update(state)
+        for k in self.kids:
+            k.up = self
+
+    def children(self): return self.kids
+    def descendants(self, control_type=None):
+        out = [x for k in self.kids for x in (k, *k.descendants())]
+        return [x for x in out if control_type in (None, x.element_info.control_type)]
+    def parent(self): return self.up
+    def window_text(self): return self.element_info.name
+    def is_visible(self): return self.visible
+    def is_enabled(self): return self.enabled
+    def rectangle(self):
+        from types import SimpleNamespace as NS
+        left, top, w, h = self.box
+        return NS(left=left, top=top, right=left + w, bottom=top + h, width=lambda: w, height=lambda: h)
+    def is_selected(self):
+        if self.on is None:
+            raise RuntimeError("no selection pattern")
+        return self.on
+    def _use(self, how):
+        self.log.append(how)
+        if self.takes is False or how == "invoke" and "hasMenu" in self.element_info.class_name:
+            from pywinauto.uia_defines import NoPatternInterfaceError
+            raise NoPatternInterfaceError()
+        if isinstance(self.takes, list) and self.takes:
+            raise self.takes.pop()
+        if self.acts:
+            self.acts(self)
+    def select(self): self._use("select")
+    def invoke(self): self._use("invoke")
+    def expand(self): self._use("expand")
+    def collapse(self): self._use("collapse")
+    def click_input(self): self._use("click")
+    @property
+    def iface_toggle(self):
+        from types import SimpleNamespace as NS
+        if self.element_info.control_type != "CheckBox":
+            raise RuntimeError("no toggle pattern")
+        return NS(CurrentToggleState=int(self.on), Toggle=lambda: self._use("toggle"))
+
+
+@test("backup ways: pages, ribbon buttons and slicers are still found when Desktop's screen parts change")
+def t_backup_ways(tmp: Path):
+    import contextlib
+    from types import SimpleNamespace as NS
+    import pywinauto
+    from pbi_bridge import desktop as d, errors
+
+    clock = [0.0]
+    fake_time = NS(time=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s))
+    patches = [(d, "time", fake_time), (d, "find_instance", lambda r=None: {"hwnd": 1, "pid": 2, "report": "R"}),
+               (d, "_show_without_focus", lambda h: None), (d, "_focus", lambda h: None),
+               (d, "keep_user_focus", lambda *a: contextlib.nullcontext()), (d, "_step", lambda s: None)]
+    keep = [(o, n, getattr(o, n)) for o, n, _ in patches] + [(d, "_report_view", d._report_view), (pywinauto, "Application", pywinauto.Application)]
+
+    def raises(fn, *want):
+        try:
+            fn()
+        except d.DesktopError as e:
+            assert all(w in str(e) for w in want), e
+            return str(e)
+        raise AssertionError("should have failed")
+    try:
+        for o, n, v in patches:
+            setattr(o, n, v)
+
+        # --- pages: a report whose pages are named like Desktop's own tabs
+        def report(names, cls="section thumbnail-container", strip="carouselScrollPane", moves=True):
+            def go(tab):
+                if moves:
+                    for t in tabs:
+                        t.on = t is tab
+            tabs = [_El("TabItem", n, cls, box=(100 * i, 900, 90, 50), acts=go) for i, n in enumerate(names)]
+            tabs[0].on = True
+            ribbon = [_El("TabItem", n, "ms-Button", n.lower(), (100 * i, 50, 90, 40), on=n == "Home") for i, n in enumerate(("Home", "View"))]
+            panes = [_El("TabItem", n, box=(1400, 250, 40, 40), on=True) for n in ("Theme", "Table view")]
+            rv = _El(kids=[_El("Tab", kids=ribbon), _El(kids=panes), _El("Tab", cls=strip, kids=reversed(tabs)),
+                           _El(cls="visualContainerHost", box=(80, 200, 1200, 690))])
+            d._RV_CACHE.clear(), d._TAB_CACHE.clear()
+            d._RV_CACHE[1] = rv
+            d._report_view = lambda win: rv
+            return tabs
+        shown = lambda tabs: [t.element_info.name for t in tabs if t.on]   # noqa: E731
+        for signs in ({}, {"cls": "new"}, {"cls": "new", "strip": "new"}):   # by class, by strip, by place on screen
+            tabs = report(["Overview", "Home", "Theme", "Table view"], **signs)
+            for n in ("Home", "Theme", "Table view", "Overview"):
+                assert d.goto_page("R", n) and shown(tabs) == [n], (signs, n, shown(tabs))
+        assert d.goto_page("R", "Overview") and len(tabs[0].log) == 1, "a showing page must not be clicked again"
+        tabs = report(["Overview", "Verkauf\u00a0(2)", "Same", "Same"])
+        assert d.goto_page("R", "Verkauf (2)") and tabs[1].on
+        assert d.goto_page("R", "Same", place=(3, 4)) and tabs[3].on and not tabs[2].on
+        assert d.goto_page("R", "Renamed", place=(1, 4)) and tabs[1].on
+        err = raises(lambda: d.goto_page("R", "Nope", place=(1, 9)), "PAGE_NOT_SHOWN", "Overview")
+        assert errors.explain(d.DesktopError(err)).startswith("[PAGE_NOT_SHOWN]")
+        report(["Overview", "Stuck"], moves=False)
+        raises(lambda: d.goto_page("R", "Stuck"), "did not switch")
+        tabs = report(["Overview", "Other"])   # Desktop stopped saying which tab is selected
+        for t in tabs:
+            t.on, t.acts = None, None
+        assert d.goto_page("R", "Other") and tabs[1].log == ["select"]
+
+        # --- ribbon
+        def ribbon(*buttons):
+            win = _El(kids=[_El("TabItem", "Start", aid="home"), *buttons])
+            app = NS(connect=lambda **k: NS(window=lambda **k: win))
+            pywinauto.Application = lambda **k: app
+        def split(name, x, **k):
+            return [_El("Button", name, "splitButtonContainer-257", box=(x, 105, 70, 60), takes=False, **k),
+                    _El("Button", name, "splitPrimaryButton root", box=(x, 105, 48, 60), **k)]
+        press = lambda n: d.click_ribbon("R", (n,))   # noqa: E731
+        hidden, real = split("Refresh", 200, visible=False), split("Refresh", 200)
+        ribbon(*hidden, *real)
+        press("Refresh")
+        assert real[1].log == ["invoke"] and not real[0].log and not hidden[1].log, "pressed the wrapper or a hidden view"
+        new = _El("Button", "?", aid="insertVisual", box=(400, 105, 60, 60))
+        data, refresh = split("Daten", 100), split("Neu laden", 200)
+        others = _El(kids=[*split("Daten", 97), *split("Neu laden", 182)])   # another view's hidden ribbon
+        ribbon(others, _El(kids=[*data, *refresh, _El(kids=[new])]))
+        press("Refresh")
+        assert refresh[1].log == ["invoke"] and not data[1].log
+        ribbon(*data, new)   # not the expected two split buttons: never guess
+        raises(lambda: press("Refresh"), "Could not find")
+        pub = _El("Button", "Ver\u200b\u00f6ffentlichen", enabled=False)
+        ribbon(pub)
+        raises(lambda: press("Publish"), "greyed out")
+        item = _El("MenuItem", "Publish", visible=False)
+        more = _El("Button", cls="ms-Button--hasMenu", aid="RibbonOverflowMenu-overflow", acts=lambda e: setattr(item, "visible", True))
+        ribbon(more, item)
+        press("Publish")
+        assert more.log == ["invoke", "expand"] and item.log == ["invoke"]
+        redrawn = _El("Button", "Publish", takes=[OSError("element is gone")])   # the ribbon was being redrawn
+        ribbon(redrawn)
+        press("Publish")
+        assert redrawn.log == ["invoke", "invoke"]
+
+        # --- slicers
+        def slicer(on=()):
+            def flip(e):
+                e.on = not e.on
+            return [_El("CheckBox", n, "slicerItemContainer", on=n in on, acts=flip) for n in ("East", "West")]
+        its = slicer()
+        assert d.slicer_items(_El(kids=its)) == its and d.slicer_items(_El(kids=[_El("ListItem", "East")]))
+        before = d.items_on(its)
+        its[0].on = True   # the click worked
+        assert d.confirm_item(lambda: its, before, "East") == {"east": True, "west": False} and not its[0].log
+        its = slicer()   # the click missed: pressed without the mouse
+        assert d.confirm_item(lambda: its, d.items_on(its), "East")["east"] and its[0].log == ["toggle"]
+        its = slicer()   # with Ctrl that would drop other selections: say so instead
+        raises(lambda: d.confirm_item(lambda: its, d.items_on(its), "East", ctrl=True), "SLICER_NOT_SET")
+        its = slicer(on=("East",))   # already the only one selected (a single-select slicer keeps it)
+        assert d.confirm_item(lambda: its, d.items_on(its), "East")["east"] and not its[0].log
+        assert d.confirm_item(lambda: [], None, "East") is None   # nothing to read: not an error
+    finally:
+        for o, n, v in keep:
+            setattr(o, n, v)
+        d._RV_CACHE.clear(), d._TAB_CACHE.clear()
+
+
 @test("safe mode: looking works, every change is refused, a damaged settings file keeps it on")
 def t_safe(tmp: Path, copy: Path):
     from pbi_bridge import settings, tom, tools
@@ -1066,6 +1233,7 @@ def main() -> int:
         t_refresh(tmp)
         t_json_text(tmp)
         t_schema_undo(tmp, copy)
+        t_backup_ways(tmp)
         t_safe(tmp, copy)
         t_update(tmp)
         if "--live" in sys.argv:

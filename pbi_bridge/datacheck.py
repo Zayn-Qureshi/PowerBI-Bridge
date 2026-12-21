@@ -529,7 +529,7 @@ def check_data(page: Optional[str] = None, screen: bool = True) -> dict:
         else:
             try:
                 if page:
-                    desktop.goto_page(inst["report"], p._page_display(pids[0]))
+                    desktop.show_page(p, pids[0], inst["report"])
                     time.sleep(1.5)
                     shown = pids[0]
                 else:

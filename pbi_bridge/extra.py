@@ -76,7 +76,7 @@ def _canvas_for(page: Optional[str], focus: bool = False, rect_only: bool = Fals
     inst = _open_inst(p)
     pid = p.resolve_page(page) if page else None
     if page:
-        desktop.goto_page(inst["report"], p._page_display(pid), unfocus=focus)
+        desktop.show_page(p, pid, inst["report"], unfocus=focus)
     return p, desktop.canvas(inst["report"], focus=focus, rect_only_key=pid if (rect_only and pid) else None)
 
 
@@ -137,8 +137,8 @@ def cleanup_instances(close_untitled: bool = True) -> dict:
 def go_to_page(page: str) -> dict:
     """Show a page in the open report (clicks its tab in Desktop)."""
     p = _project()
-    name = p._page_display(p.resolve_page(page))
-    return {"page": name, "clicked": desktop.goto_page(_open_inst(p)["report"], name)}
+    pid = p.resolve_page(page)
+    return {"page": p._page_display(pid), "clicked": desktop.show_page(p, pid, _open_inst(p)["report"])}
 
 
 @mcp.tool()
@@ -507,7 +507,10 @@ def _snapshot_page(page: Optional[str], max_width: int, wait: bool):
         return None
     if page:
         pid = p.resolve_page(page)
-        desktop.goto_page(inst["report"], p._page_display(pid))
+        try:
+            desktop.show_page(p, pid, inst["report"])
+        except desktop.DesktopError:
+            pass   # Desktop also draws a page it does not show, from its id
     else:
         ids = _page_ids(p, None)
         shown = desktop.shown_page(inst["report"]) if len(ids) > 1 else None
@@ -546,8 +549,8 @@ def record_gif(seconds: float = 4.0, page: Optional[str] = None, visual: Optiona
         pid = p.resolve_page(page)
         other = next((x for x in pages if x != pid), None)
         if other:
-            desktop.goto_page(_open_inst(p)["report"], p._page_display(other))
-        desktop.goto_page(_open_inst(p)["report"], p._page_display(pid))
+            desktop.show_page(p, other, _open_inst(p)["report"])
+        desktop.show_page(p, pid, _open_inst(p)["report"])
         cv = desktop.canvas(p.name, focus=False)
     rect = _visual_screen_rect(p, page, visual, cv)[0] if (page and visual) else cv["host"]
     out = p.root / ".bridge_captures" / f"{time.strftime('%Y%m%d-%H%M%S')}.gif"
@@ -566,13 +569,18 @@ def click_slicer(page: str, visual: str, item: str, multi_select: bool = False):
     was = desktop.cursor_pos()
     try:
         dropdown = _slicer_is_dropdown(p, page, visual, hit["element"]) and cv.get("rv") is not None
+        before = None if dropdown else desktop.items_on(desktop.slicer_items(hit["element"]))
+        now = None
         # a dropdown's closed box shows the current choice ('All'): never click that text, use its list
         if dropdown or not desktop.click_text_in(hit["element"], item, ctrl=multi_select, exclude=header):
             names = None
             if dropdown:
                 # a dropdown: open it, click the item in its popup list, close it again
                 items = desktop.open_dropdown_items(cv["rv"], hit["element"])
+                before = desktop.items_on(items)
                 ok = desktop.click_item(items, item, ctrl=multi_select)
+                if ok:
+                    now = desktop.confirm_item(lambda: desktop.dropdown_items(cv["rv"]), before, item, multi_select)
                 names = sorted({(e.element_info.name or "").strip() for e in items} - {""})
                 time.sleep(0.4)
                 if desktop.dropdown_items(cv["rv"]):
@@ -588,11 +596,14 @@ def click_slicer(page: str, visual: str, item: str, multi_select: bool = False):
                                 and " . " not in n and n != desktop.DROPDOWN_CHEVRON})
             if names is not None:
                 raise RuntimeError(f"No item {item!r} in that slicer. Items seen: {names[:40]}")
+        else:
+            now = desktop.confirm_item(lambda: desktop.slicer_items(hit["element"]), before, item, multi_select)
         desktop.park_cursor(cv["inst"]["hwnd"])
         png, _ = desktop.screenshot_canvas(cv, 1600, timeout=10)
     finally:
         desktop.put_cursor(was)
-    return [f"clicked {item!r}", Image(data=png, format="png")]
+    said = f"clicked {item!r}" + (f"; selected now: {[k for k, on in now.items() if on] or 'nothing'}" if now else "")
+    return [said, Image(data=png, format="png")]
 
 
 def _slicer_is_dropdown(p: rpt.ReportProject, page: str, visual: str, element) -> bool:

@@ -353,9 +353,9 @@ def _replay(inst: dict, p: rpt.ReportProject, pid: str) -> str:
     (confirmed), so the reload loses nothing."""
     others = [x for x in p._pages_meta().get("pageOrder", []) if x != pid]
     if others:
-        desktop.goto_page(inst["report"], p._page_display(others[0]))
+        desktop.show_page(p, others[0], inst["report"])
         time.sleep(0.8)
-        desktop.goto_page(inst["report"], p._page_display(pid))
+        desktop.show_page(p, pid, inst["report"])
         return "page switch"
     if not desktop.bridge_available(inst["pid"]):
         raise RuntimeError("one-page report and this Desktop cannot reload files: entrance animations cannot be "
@@ -395,25 +395,10 @@ def _idle_cpu(pid: int) -> float:
 
 
 def _slicer_items(el) -> list:
-    out = []
     try:
-        for e in el.descendants(control_type="ListItem"):
-            n = (e.element_info.name or "").strip()
-            if n and n.lower() not in ("select all",):
-                out.append(e)
+        return [e for e in desktop.slicer_items(el) if desktop.plain(e.element_info.name) not in ("", "select all")]
     except Exception:
-        pass
-    return out
-
-
-def _is_selected(e) -> Optional[bool]:
-    try:
-        return bool(e.iface_selection_item.CurrentIsSelected)
-    except Exception:
-        try:
-            return bool(e.is_selected())
-        except Exception:
-            return None
+        return []
 
 
 def measure_animation(page: str, visual: Optional[str], seconds: float = 4.0, slicer_test: bool = True) -> dict:
@@ -431,7 +416,7 @@ def measure_animation(page: str, visual: Optional[str], seconds: float = 4.0, sl
     out: dict[str, Any] = {"visual": visual or "(whole page)", "watchedSeconds": seconds}
     verdict = []
 
-    desktop.goto_page(inst["report"], p._page_display(pid))
+    desktop.show_page(p, pid, inst["report"])
     time.sleep(1.0)
     cv = desktop.canvas(inst["report"])
     rect, _hit = _visual_rect(p, pid, cv, visual)   # positions do not change on replay
@@ -520,7 +505,7 @@ def _slicer_test(p, pid, inst, visual, seconds, verdict, entrance: bool = True) 
         return {"skipped": "no list slicer with visible values on this page"}
     title, hit = slicer
     items = _slicer_items(hit["element"])
-    target = next((e for e in items if _is_selected(e) is False), items[0])
+    target = next((e for e in items if desktop.item_on(e) is False), items[0])
     name = (target.element_info.name or "").strip()
     rect, _h = _visual_rect(p, pid, cv, visual)
     before = desktop._grab(rect, inst["hwnd"]).convert("L").resize((160, 90))
@@ -553,7 +538,7 @@ def _slicer_test(p, pid, inst, visual, seconds, verdict, entrance: bool = True) 
         desktop.click_text_in(hit2["element"], name)
         time.sleep(1.0)
         again = next((e for e in _slicer_items(hit2["element"]) if (e.element_info.name or "").strip() == name), None)
-        sel = _is_selected(again) if again is not None else None
+        sel = desktop.item_on(again) if again is not None else None
         after = desktop.wait_settled(rect, inst["hwnd"], [], timeout=seconds)[0].convert("L").resize((160, 90))
         res["restored"] = (sel is False) if sel is not None else not _frames_differ(before, after)
         if not res["restored"]:

@@ -127,6 +127,14 @@ Windows SmartScreen or antivirus may warn about the unsigned exe on first start;
   PowerBI-Bridge window > Overview, or with `PowerBI-Bridge.exe --safe-mode on`. It works at once, no restart needed.
   For one AI app only, set `PBI_BRIDGE_SAFE_MODE=1` in that app's MCP settings. It limits PowerBI-Bridge, not what an
   AI app can do to your files with its own tools.
+- **Backup ways to work Power BI Desktop's window:** page tabs, ribbon buttons and slicer items are each found in more
+  than one way, so a Desktop update that changes one of them is less likely to break the bridge. Page switches and
+  slicer clicks are now checked; if Desktop did not follow, you get `[PAGE_NOT_SHOWN]` or `[SLICER_NOT_SET]` instead
+  of a result from the wrong page or selection.
+- Fixed: pressing Desktop's own Refresh button. The bridge pressed the frame around the button, so the click was often
+  lost (1.3.0 blamed Desktop for this). It is only used for sources that need a sign-in.
+- Fixed: a page named like one of Desktop's own tabs ("Home", "Theme") could be mixed up with that tab.
+- Fixed: the animation check skipped its slicer test on current Desktop versions.
 - Fixed: TMSL commands sent as JSON text were refused before they ran.
 - Fixed: a command sent as a DAX query could change the model without an undo point. It is now refused.
 

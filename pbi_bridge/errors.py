@@ -38,6 +38,9 @@ RULES: list[tuple[str, str, str]] = [
     ("BAD_QUERY", r"BAD_QUERY|mining model", "DAX queries start with EVALUATE (e.g. EVALUATE 'Sales'); DMV queries are SELECT ... FROM $SYSTEM.<view>."),
     ("INVALID_ARGUMENT", r"INVALID_ARGUMENT|must be one of|must be #RRGGBB|Colour must be|Give either|scope must be", "Fix the argument as the message says and retry."),
     ("DIALOG_WAITING", r"did not close within|No refresh detected|dialog", "A Desktop dialog is waiting: call doctor(windows=True) to see it."),
+    ("PAGE_NOT_SHOWN", r"PAGE_NOT_SHOWN", "Check that Desktop is on Report view (desktop window screenshot) and has this "
+     "page: page(action='list'). If the page was just added, reopen the report."),
+    ("SLICER_NOT_SET", r"SLICER_NOT_SET", "Take a screenshot of the page: a dialog or another visual may cover the slicer. Then retry."),
     ("VIEW_NOT_READY", r"Report view not found|Page canvas not found", "Switch Desktop to Report view (or wait for it to finish loading) and retry."),
     ("NOT_FOUND", r"(Page|Visual|Measure|Column|Table|Backup|Role|Field|Undo point|Relationship) not found|No open report matches|not found:|No item |has no partition", "List what exists: list_pages / list_visuals / describe_model."),
     ("DAX_ERROR", r"DAX_ERROR|Calculation error|MdxScript|cannot be found or may not be used|syntax|The expression|DAX|semantic error|Query \(\d+, \d+\)", "Check names with describe_model and test with validate_dax / run_dax_query."),

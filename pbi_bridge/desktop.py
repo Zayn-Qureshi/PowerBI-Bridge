@@ -6,7 +6,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 TITLE_SUFFIX = " - Power BI Desktop"
 IS_WIN = sys.platform == "win32"
@@ -64,8 +64,14 @@ LABELS: dict[str, tuple[str, ...]] = {
 }
 
 
+def plain(text: Optional[str]) -> str:
+    """Text as compared here: no case, no invisible characters, single spaces (Desktop puts zero-width and
+    no-break spaces into some labels)."""
+    return " ".join("".join(c for c in str(text or "") if c not in "\u200b\u200c\u200d\u2060\ufeff").split()).casefold()
+
+
 def labels(name: str) -> set[str]:
-    n = name.strip().lower()
+    n = plain(name)
     return {n, n.replace("'", "’"), *LABELS.get(n, ())}
 
 
@@ -73,7 +79,7 @@ def label_match(element, name: str) -> bool:
     """True when the element's text or AutomationId is this label (in English or a known translation)."""
     want = labels(name)
     try:
-        if element.window_text().strip().lower() in want:
+        if plain(element.window_text()) in want:
             return True
         aid = (element.element_info.automation_id or "").strip().lower()
         return bool(aid) and aid.replace("button", "").replace("_", " ").strip() in want
@@ -1257,15 +1263,51 @@ def _is_selected_tab(e) -> bool:
 _TAB_CACHE: dict = {}   # (Desktop window, page name) -> its page tab element
 
 
-def goto_page(report: Optional[str], display_name: str, unfocus: bool = False) -> bool:
-    """Click the page tab with this name in Report view. unfocus: then move keyboard focus to the canvas (only
-    when Desktop is about to come to the front anyway, for a real click or hover: focusing can activate it)."""
+def show_page(p, page_id: str, report: Optional[str] = None, unfocus: bool = False) -> bool:
+    """goto_page for a page of project p: also knows which tab it is by position, for when its name does not help."""
+    ids = [x for x in p._pages_meta().get("pageOrder", []) if (p.pages_dir / x / "page.json").is_file()]
+    place = (ids.index(page_id), len(ids)) if page_id in ids else None
+    return goto_page(report or p.name, p._page_display(page_id), unfocus=unfocus, place=place)
+
+
+def _page_tabs(rv, kinds: tuple[str, ...] = ("TabItem",)) -> list:
+    """The page tabs, left to right. The ribbon, the view switcher and the panes have tabs too ('Home', 'Table view',
+    'Theme'), so page tabs are told apart by their class, else by the strip they sit in, else by their place under
+    the page canvas."""
+    found = _walk(rv, lambda e: e.element_info.control_type in kinds, max_depth=20)
+    tabs = [e for e in found if "thumbnail-container" in _cls(e)]
+    if not tabs:
+        def in_strip(e) -> bool:
+            try:
+                return "carousel" in _cls(e.parent())
+            except Exception:
+                return False
+        tabs = [e for e in found if in_strip(e)]
+    if not tabs:
+        host = _canvas_host(rv)
+        if host is not None:
+            box = host.rectangle()
+
+            def below(e) -> bool:
+                r = e.rectangle()
+                return r.top >= box.bottom and r.width() > 0 and not (e.element_info.automation_id or "")
+            tabs = [e for e in found if below(e)]
+    return sorted(tabs, key=lambda e: e.rectangle().left)
+
+
+def goto_page(report: Optional[str], display_name: str, unfocus: bool = False,
+              place: Optional[tuple[int, int]] = None) -> bool:
+    """Show the page with this name in Report view and confirm that Desktop shows it; raises DesktopError when it
+    does not, so nothing is ever read from or clicked on another page. place: (position, number of pages) of the
+    page, used when its name matches no tab or several.
+    unfocus: then move keyboard focus to the canvas (only when Desktop is about to come to the front anyway, for a
+    real click or hover: focusing can activate it)."""
     _step("switching page")
     _require_win()
     from pywinauto import Desktop
 
     inst = find_instance(report)
-    want = display_name.strip().lower()
+    want = plain(display_name)
     tab = _TAB_CACHE.get((inst["hwnd"], want))
     if tab is not None:
         try:
@@ -1276,35 +1318,54 @@ def goto_page(report: Optional[str], display_name: str, unfocus: bool = False) -
     _show_without_focus(inst["hwnd"])
     with keep_user_focus(inst["pid"], inst["hwnd"]):
         rv = _report_view(Desktop(backend="uia").window(handle=inst["hwnd"]))
-        # page tabs sit outside the canvas: walk everything but the visuals, once
+        tab, tabs = _find_page_tab(rv, want, place)
+        if tab is None:
+            raise DesktopError(f"PAGE_NOT_SHOWN: no tab for page {display_name!r} in Power BI Desktop. Tabs seen: "
+                               f"{[t.element_info.name for t in tabs][:20]}")
+        if _is_selected_tab(tab):
+            return True   # already showing: selecting it again only gives the tab focus (and its tooltip)
 
-        def _named(e) -> bool:
+        def real_click():
+            _focus(inst["hwnd"])   # last resort: a real click needs the window in front
+            tab.click_input()
+        for how in (lambda: tab.select(), lambda: tab.invoke(), real_click):
             try:
-                return (e.element_info.name or "").strip().lower() == want
+                how()
             except Exception:
-                return False
-        named = _walk(rv, _named)
-        for ct in ("TabItem", "ListItem", "Button", "Text"):
-            for e in [x for x in named if x.element_info.control_type == ct]:
-                if (e.element_info.name or "").strip().lower() != display_name.lower():
-                    continue
-                if ct == "TabItem":
-                    _TAB_CACHE[(inst["hwnd"], want)] = e
-                if ct == "TabItem" and _is_selected_tab(e):
-                    return True   # already showing: selecting it again only gives the tab focus (and its tooltip)
-                for how in ("select", "invoke"):
-                    try:
-                        getattr(e, how)()
-                        time.sleep(1.5)
-                        if unfocus:
-                            _unfocus_tab(rv)
-                        return True
-                    except Exception:
-                        continue
-                _focus(inst["hwnd"])   # last resort: a real click needs the window in front
-                e.click_input()
-                time.sleep(1.5)
+                continue
+            time.sleep(1.5)
+            if _shows(tab, tabs):
+                if unfocus:
+                    _unfocus_tab(rv)
                 return True
+    raise DesktopError(f"PAGE_NOT_SHOWN: Power BI Desktop did not switch to page {display_name!r}.")
+
+
+def _find_page_tab(rv, want: str, place: Optional[tuple[int, int]]) -> tuple[Any, list]:
+    """(the tab of the page, all page tabs). By name; by position when no tab or several have that name."""
+    tabs = _page_tabs(rv) or _page_tabs(rv, ("ListItem", "Button"))
+    named = [t for t in tabs if plain(t.element_info.name) == want]
+    if len(named) == 1:
+        _TAB_CACHE[(rv_window(rv), want)] = named[0]
+        return named[0], tabs
+    if place and place[1] == len(tabs):
+        return tabs[place[0]], tabs
+    return (named[0] if named else None), tabs
+
+
+def rv_window(rv) -> Optional[int]:
+    """The Desktop window a report view pane belongs to."""
+    return next((hwnd for hwnd, pane in _RV_CACHE.items() if pane is rv), None)
+
+
+def _shows(tab, tabs: list) -> bool:
+    """The tab is the selected one. When no tab at all says it is selected, Desktop no longer tells: assume it is."""
+    for _ in range(4):
+        if _is_selected_tab(tab):
+            return True
+        if not any(_is_selected_tab(t) for t in tabs):
+            return True
+        time.sleep(0.5)
     return False
 
 
@@ -1578,12 +1639,12 @@ def click_text_in(element, text: str, ctrl: bool = False, exclude: Optional[set]
     exclude: names that are not items (a slicer's header), never clicked."""
     _step("clicking a slicer item")
     from pywinauto import keyboard
-    want = text.strip().lower()
-    if want in {x.strip().lower() for x in (exclude or ())}:
+    want = plain(text)
+    if want in {plain(x) for x in (exclude or ())}:
         return False
-    cands = [e for e in element.descendants() if (e.element_info.name or "").strip().lower() == want]
+    cands = [e for e in element.descendants() if plain(e.element_info.name) == want]
     if not cands:
-        cands = [e for e in element.descendants() if (e.element_info.name or "").strip().lower().startswith(want)]
+        cands = [e for e in element.descendants() if plain(e.element_info.name).startswith(want)]
     if not cands:
         return False
     target = min(cands, key=lambda e: e.rectangle().width() * e.rectangle().height())
@@ -1659,15 +1720,84 @@ def close_dropdown(slicer_element) -> None:
     _click_dropdown_arrow(slicer_element)
 
 
+def slicer_items(element) -> list:
+    """The items of a slicer that shows them on the page: check boxes today, list items in older versions."""
+    items = _walk(element, lambda e: "slicerItemContainer" in _cls(e), into_visuals=True)
+    return items or _walk(element, lambda e: e.element_info.control_type in ("CheckBox", "RadioButton", "ListItem"),
+                          into_visuals=True)
+
+
+def _item_named(items: list, text: str):
+    want = plain(text)
+    return next((e for e in items if plain(e.element_info.name) == want), None) or \
+        next((e for e in items if plain(e.element_info.name).startswith(want)), None)
+
+
+def item_on(e) -> Optional[bool]:
+    """Is this slicer item selected? None: it does not say."""
+    try:
+        return e.iface_toggle.CurrentToggleState == 1
+    except Exception:
+        pass
+    try:
+        return bool(e.iface_selection_item.CurrentIsSelected)
+    except Exception:
+        return None
+
+
+def items_on(items: list) -> Optional[dict]:
+    """{item name: selected}, or None when the items cannot be read (then a click cannot be checked)."""
+    try:
+        states = {plain(e.element_info.name): item_on(e) for e in items}
+    except Exception:
+        return None
+    return states if states and None not in states.values() else None
+
+
+def press_item(e) -> bool:
+    """Click a slicer item through accessibility, without the mouse."""
+    for how in (lambda: e.iface_toggle.Toggle(), lambda: e.iface_selection_item.Select(), lambda: e.iface_invoke.Invoke()):
+        try:
+            how()
+            return True
+        except Exception:
+            continue
+    return False
+
+
+def confirm_item(read_items, before: Optional[dict], text: str, ctrl: bool = False, wait: float = 2.0) -> Optional[dict]:
+    """After a click on slicer item text: wait until the selection changed; if it did not, the click was not taken, so
+    press the item without the mouse. Returns the selection now (None: it cannot be read). Raises when the item is
+    still not selected."""
+    def changed() -> Optional[dict]:
+        end = time.time() + wait
+        while True:
+            now = items_on(read_items())
+            if now is None or now != before or time.time() >= end:
+                return now
+            time.sleep(0.25)
+    if before is None:
+        return items_on(read_items())
+    now = changed()
+    if now is None or now != before:
+        return now
+    item = _item_named(read_items(), text)
+    if item is None or item_on(item) and sum(now.values()) == 1:
+        return now   # it was the only selected item already
+    if not ctrl and press_item(item):   # without the mouse there is no Ctrl: it would drop the other selections
+        now = changed()
+        if now is None or now != before:
+            return now
+    raise DesktopError(f"SLICER_NOT_SET: Power BI Desktop did not take the click on {text!r}; the slicer is unchanged.")
+
+
 def click_item(items: list, text: str, ctrl: bool = False) -> bool:
     """Click the item whose name is text (exact, else starts with)."""
     from pywinauto import keyboard
-    want = text.strip().lower()
-    hit = [e for e in items if (e.element_info.name or "").strip().lower() == want] or \
-          [e for e in items if (e.element_info.name or "").strip().lower().startswith(want)]
-    if not hit:
+    hit = _item_named(items, text)
+    if hit is None:
         return False
-    r = hit[0].rectangle()
+    r = hit.rectangle()
     if ctrl:
         keyboard.send_keys("{VK_CONTROL down}")
     try:
@@ -1687,32 +1817,131 @@ def click_ribbon(report: Optional[str], names: tuple[str, ...], tab: Optional[st
         return _click_ribbon(inst, names, tab)
 
 
+def _find_buttons(win, name: str, kinds: tuple[str, ...] = ("Button",)) -> list:
+    """Buttons with this label, the one to press first. A split button (Refresh) is a wrapper that cannot be pressed
+    around the real button, both with the same label; and every view of Desktop keeps its own hidden ribbon."""
+    out = []
+    for kind in kinds:
+        for b in win.descendants(control_type=kind):
+            if label_match(b, name):
+                try:
+                    rank = ("container" in _cls(b).lower(), not b.is_visible(), not b.is_enabled(), b.rectangle().width() <= 0)
+                except Exception:
+                    continue   # gone meanwhile
+                out.append((rank, len(out), b))
+    return [b for _rank, _n, b in sorted(out, key=lambda x: x[:2])]
+
+
+def _refresh_by_place(win) -> list:
+    """The Refresh button in a language we have no label for: on the Home ribbon it is the second of the two split
+    buttons (Get data, Refresh) left of the New visual button. Looks only inside that button's own ribbon: the other
+    views keep hidden ribbons at the same place."""
+    try:
+        new_visual = next(b for b in win.descendants(control_type="Button")
+                          if (b.element_info.automation_id or "") == "insertVisual")
+        edge, area = new_visual.rectangle(), new_visual
+        for _ in range(8):
+            area = area.parent()
+            if area is None:
+                return []
+            split = [b for b in area.descendants(control_type="Button") if "splitPrimaryButton" in _cls(b)
+                     and 0 < b.rectangle().right <= edge.left]
+            if split:
+                split.sort(key=lambda b: b.rectangle().left)
+                if len(split) == 2:
+                    return [split[1]]
+                if len(split) > 2:
+                    return []
+    except Exception:
+        pass
+    return []
+
+
+def _overflow(win) -> Optional[Any]:
+    """The ribbon's '...' button: a narrow window moves the buttons that do not fit into its menu."""
+    try:
+        return next((b for b in win.descendants(control_type="Button") if b.is_visible()
+                     and "overflowmenu" in (b.element_info.automation_id or "").lower()), None)
+    except Exception:
+        return None
+
+
 def _click_ribbon(inst: dict, names: tuple[str, ...], tab: Optional[str]) -> str:
     from pywinauto import Application
     app = Application(backend="uia").connect(handle=inst["hwnd"])
     win = app.window(handle=inst["hwnd"])
     if tab:
         try:
-            tabs = [t for t in win.descendants(control_type="TabItem") if label_match(t, tab)]
+            tabs = _find_buttons(win, tab, ("TabItem",))
             if tabs:
                 tabs[0].select() if hasattr(tabs[0], "select") else tabs[0].click_input()
                 time.sleep(0.8)
         except Exception:
             pass
-    for name in names:
-        try:
-            btns = [b for b in win.descendants(control_type="Button") if label_match(b, name)]
-        except Exception:
-            btns = []
-        if not btns:
-            continue
-        try:
-            btns[0].invoke()
-        except Exception:
+
+    def press(btns: list, name: str) -> str:
+        for _ in range(10):   # greyed out for a moment while Desktop works (e.g. a refresh that just ended)
+            if btns[0].is_enabled():
+                break
+            time.sleep(0.5)
+        else:
+            raise DesktopError(f"The {name!r} button in Power BI Desktop is greyed out right now.")
+        if not any(_press_ribbon(b) for b in btns):
             _focus(inst["hwnd"])
             btns[0].click_input()
         return name
+
+    def find_and_press() -> Optional[str]:
+        for name in names:
+            btns = _find_buttons(win, name) or (_refresh_by_place(win) if plain(name) == "refresh" else [])
+            if btns:
+                return press(btns, name)
+        more = _overflow(win)
+        if more is None or not _press_ribbon(more):
+            return None
+        time.sleep(1.0)
+        for name in names:
+            btns = _find_buttons(win, name, ("MenuItem", "Button"))
+            if btns:
+                return press(btns, name)
+        try:
+            more.collapse()
+        except Exception:
+            pass
+        return None
+
+    for attempt in range(3):
+        try:
+            done = find_and_press()
+        except DesktopError:
+            raise
+        except Exception as e:   # noqa: BLE001  the ribbon was being redrawn while we read it: look again
+            if attempt == 2:
+                raise DesktopError(f"Could not press {names[0]!r} in Power BI Desktop: {type(e).__name__} {e}") from e
+            time.sleep(1.0)
+            continue
+        if done:
+            return done
+        break
     raise DesktopError(f"Could not find a {names[0]!r} button in Power BI Desktop.")
+
+
+def _press_ribbon(b) -> bool:
+    """Press a ribbon button without the mouse (one that opens a menu is expanded). False: this element cannot be
+    pressed, e.g. the wrapper of a split button."""
+    from pywinauto.uia_defines import NoPatternInterfaceError
+    try:
+        b.invoke()
+        return True
+    except NoPatternInterfaceError:
+        pass
+    if "hasmenu" not in _cls(b).lower():
+        return False
+    try:
+        b.expand()
+        return True
+    except NoPatternInterfaceError:
+        return False
 
 
 def screenshot(report: Optional[str] = None, max_width: int = 1600) -> bytes:
