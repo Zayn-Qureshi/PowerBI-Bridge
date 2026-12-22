@@ -697,7 +697,7 @@ def _layout_issues(p: rpt.ReportProject, pid: str, grid: float = 8, gap_toleranc
     for v in vis:
         if v["x"] < 0 or v["y"] < 0 or v["x"] + v["w"] > pw + 0.5 or v["y"] + v["h"] > ph + 0.5:
             issues.append({"issue": "off-page", "visual": v["title"], "detail": f"extends past the {pw}x{ph} page"})
-        if v["type"] not in ("shape", "image", "textbox", "basicShape") and (v["w"] < 60 or v["h"] < 30):
+        if v["type"] not in ("shape", "image", "textbox", "basicShape", "actionButton") and (v["w"] < 60 or v["h"] < 30):
             issues.append({"issue": "tiny", "visual": v["title"], "detail": f"{v['w']:.0f}x{v['h']:.0f}"})
     for i, a in enumerate(vis):
         for bb in vis[i + 1:]:
@@ -1409,6 +1409,8 @@ def review_report(page: Optional[str] = None) -> dict:
             if vt and vt not in ("textbox", "shape", "image", "slicer", "actionButton", "basicShape", "card", "cardVisual") \
                     and not rpt._visual_title(d) and not d.get("parentGroupName"):
                 findings.append({"page": disp, "severity": "info", "issue": "no title", "visual": d.get("name"), "type": vt})
+    if not page:
+        findings += quality.page_findings(p)
     st = _saved_state(p, page)
     for pg in st["pages"]:
         for s in pg["slicers"]:
@@ -1497,7 +1499,10 @@ def generate_mobile_layout(page: str, width: int = 320, gap: int = 8, overwrite:
             if half is not None:
                 y, half = y + 110 + gap, None
             h = 60 if vt in ("textbox",) else (90 if vt == "slicer" else max(180, min(420, width * aspect)))
-            rect = {"x": 0.0, "y": y, "width": float(width), "height": float(h)}
+            w = float(width)
+            if vt == "actionButton":   # a button keeps its size
+                w, h = min(w, float(pos.get("width", 40))), float(pos.get("height", 40))
+            rect = {"x": 0.0, "y": y, "width": w, "height": float(h)}
             y += h + gap
         write_json(mf, {"$schema": MOBILE_SCHEMA, "position": {**{k: float(v) for k, v in rect.items()}, "z": 0.0,
                                                                   "tabOrder": float(len(placed))}})

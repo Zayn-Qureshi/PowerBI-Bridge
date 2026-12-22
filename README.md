@@ -112,6 +112,7 @@ and changes nothing, so it can run on GitHub for every pull request. Copy
 | Model files (TMDL, `model.bim`) that Microsoft's own library refuses | Model keywords newer than that library |
 | A measure defined twice | Overlapping visuals, saved slicer selections, contrast |
 | Visuals or filters that use a table, column or measure the model does not have | Alt text, descriptions, number formats |
+| | Links to deleted tooltip or drillthrough pages |
 
 - Options: `--fail-on warning` (warnings fail too), `--all` (show suggestions), `--json`.
 - Exit code: 0 passed, 1 problems found, 2 a project could not be checked (for example no project found, or the old
@@ -140,6 +141,21 @@ and changes nothing, so it can run on GitHub for every pull request. Copy
 | `pbi_bridge/tom.py` | Live model: connection, model edits, TMSL (`"database": "current"` allowed), refresh, cache clearing |
 | `pbi_bridge/report.py` | PBIR report files: pages, visuals, filters, backups, validation |
 | `pbi_bridge/desktop.py` | Desktop window: find/open/save/close, popups, canvas location, Desktop Bridge (reload, snapshots), window capture (PrintWindow), clicks |
+
+## New in 1.6.0
+
+- **Tooltip pages:** `page(action='tooltip', page='Region tooltip')` makes a small page that pops up when a chart is
+  hovered; `format_visual(tooltip_page='Region tooltip')` chooses it for a chart. Custom visuals that cannot show
+  tooltip pages are refused with the reason.
+- **Drillthrough pages:** `page(action='drillthrough', page='Region details', fields=['Sales[Region]'])` makes a detail
+  page that readers open by right-clicking a data point, with a back button. The answer lists the visuals it can be
+  reached from.
+- Existing pages can be turned into one, and back with `page(action='normal')`. Deleting a tooltip page sets the charts
+  that used it back to Power BI's own tooltip.
+- `check_report` and `--check` warn about links to deleted pages, and about drillthrough pages nobody can reach.
+- Fixed: a copied page kept the filter names of the original, which have to be unique in a report; its groups and
+  visual interactions now belong to the copy's own visuals.
+- Fixed: `auto_layout` without a template stretched buttons to the size of a chart, and so did the phone layout.
 
 ## New in 1.5.0
 

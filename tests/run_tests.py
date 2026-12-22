@@ -1076,6 +1076,177 @@ def t_quality(tmp: Path, copy: Path):
     call("project", {"action": "set", "pbip_path": str(copy)})
 
 
+@test("tooltip and drillthrough pages: made, linked, copied, renamed, deleted, reviewed; mistakes change nothing")
+def t_pages(tmp: Path, copy: Path):
+    import shutil
+    from pbi_bridge import extra, server as s
+    from pbi_bridge.report import lit, read_json as rj, visual_link, write_json
+
+    root = tmp / "pages"
+    shutil.copytree(Path(__file__).parent / "sample", root)   # a fresh one: other tests add pages to the copy
+    call("project", {"action": "set", "pbip_path": str(root / "Sample.pbip")})
+    p = s.S.project
+    page = lambda n: rj(p.pages_dir / p.resolve_page(n) / "page.json")   # noqa: E731
+    nav = lambda: [f for f in extra.review_report()["findings"] if f.get("category") == "navigation"]   # noqa: E731
+    files = lambda: {f: f.read_bytes() for f in p.definition.rglob("*") if f.is_file()}   # noqa: E731
+    first = p._page_display(p._pages_meta()["pageOrder"][0])
+    chart = next(v["name"] for v in p.list_visuals(first) if "Chart" in v["type"])
+    before_chart = p.get_visual_json(first, chart)
+    assert nav() == []
+    others = lambda: [(f.get("page"), f["issue"], str(f.get("visual"))) for f in extra.review_report()["findings"]]   # noqa: E731
+    found_before = others()
+
+    # everything in one batch: page, its visual, the link
+    r = call_json("edit_report", {"steps": [
+        {"tool": "page", "action": "tooltip", "args": {"page": "Tip"}},
+        {"tool": "visual", "action": "add", "args": {"page": "Tip", "visual_type": "card", "fields": {"Values": ["Sales[Total Sales]"]}}},
+        {"tool": "format_visual", "args": {"page": first, "visual": chart, "tooltip_page": "Tip"}},
+        {"tool": "page", "action": "drillthrough", "args": {"page": "Details", "fields": ["Sales[Region]"], "keep_filters": False}}]})
+    assert r["ok"] and all(x["ok"] for x in r["steps" if "steps" in r else "results"]), r
+    tip, det = page("Tip"), page("Details")
+    assert (tip["type"], tip["pageBinding"]["type"], tip["width"], tip["height"], tip["displayOption"], tip["visibility"]) == \
+        ("Tooltip", "Tooltip", 320, 240, "ActualSize", "HiddenInViewMode") and "filterConfig" not in tip, tip
+    flt, par = det["filterConfig"]["filters"][0], det["pageBinding"]["parameters"][0]
+    assert det["type"] == "Drillthrough" and flt["howCreated"] == "Drillthrough" and "filter" not in flt
+    assert par["boundFilter"] == flt["name"] and par["fieldExpr"] == flt["field"] and det["pageBinding"]["acceptsFilterContext"] == "None"
+    card = p.list_visuals("Tip")[0]
+    assert "300" in json.dumps(card) and "220" in json.dumps(card), f"the first visual fills the small page: {card}"
+    link = p.get_visual_json(first, chart)["visual"]["visualContainerObjects"]["visualTooltip"][0]["properties"]
+    assert link == {"show": lit(True), "type": lit("Canvas"), "section": lit(p.resolve_page("Tip"))}
+    back = p.back_button(p.resolve_page("Details"))
+    assert visual_link(rj(back))["type"] == "Back" and rj(back)["visual"]["objects"]["icon"][0]["properties"]["shapeType"] == lit("back")
+    assert nav() == [] and p.validate(True)["ok"], (nav(), p.validate(True))
+    assert [x.get("type") for x in call_json("page", {"action": "list"})["pages"]].count("Tooltip") == 1
+
+    extra_findings = [f for f in others() if f not in found_before]
+    assert not [f for f in extra_findings if f[0] == "Details"], extra_findings   # an empty page with its button
+    # once more on the same page: no second binding, filter or button
+    r = call_json("page", {"action": "drillthrough", "page": "Details", "fields": ["Sales[Region]", "Sales[Product]"]})
+    det = page("Details")
+    assert len(det["filterConfig"]["filters"]) == len(det["pageBinding"]["parameters"]) == 2 and "backButton" not in r
+    assert det["pageBinding"]["acceptsFilterContext"] == "None" and any(first in x for x in r["reachedFrom"]), r
+    # layouts leave the button its size, and nothing lies on it
+    call("visual", {"action": "add", "page": "Details", "visual_type": "tableEx", "fields": {"Values": ["Sales[Region]"]}})
+    for args in ({}, {"template": "dashboard"}, {"template": "focus"}):
+        call("page", {"action": "auto_layout", "page": "Details", **args})
+        b, t = (v["position"] for v in sorted((rj(f) for f in (p.pages_dir / p.resolve_page("Details") / "visuals").glob("*/visual.json")),
+                                              key=lambda d: d["visual"]["visualType"]))
+        assert b["width"] <= 48 and (t["x"] >= b["x"] + b["width"] or t["y"] >= b["y"] + b["height"]), (args, b, t)
+
+    # a copy gets its own names; removing the filter removes the field
+    call("page", {"action": "duplicate", "page": "Details", "new_display_name": "Copy"})
+    a, c = page("Details"), page("Copy")
+    names = lambda d: {d["pageBinding"]["name"], *(x["name"] for x in d["pageBinding"]["parameters"]), *(f["name"] for f in d["filterConfig"]["filters"])}   # noqa: E731
+    assert not names(a) & names(c) and {x["boundFilter"] for x in c["pageBinding"]["parameters"]} == {f["name"] for f in c["filterConfig"]["filters"]}
+    call("filter", {"action": "remove", "scope": "page", "page": "Copy", "filter_name": c["filterConfig"]["filters"][0]["name"]})
+    assert len(page("Copy")["pageBinding"]["parameters"]) == 1
+    call("page", {"action": "normal", "page": "Copy"})
+    c = page("Copy")
+    assert not {"type", "pageBinding", "visibility", "filterConfig"} & set(c), c
+    call("page", {"action": "delete", "page": "Copy"})
+    # settings somebody chose survive a second call; None of the review's advice changes them
+    f = p.pages_dir / p.resolve_page("Details") / "page.json"
+    d = rj(f)
+    d["pageBinding"].update({"acceptsFilterContext": "None", "referenceScope": "CrossReport"})
+    write_json(f, d)
+    again = {"action": "drillthrough", "page": "Details", "fields": ["Sales[Region]"]}
+    call("page", again)
+    assert page("Details")["pageBinding"]["acceptsFilterContext"] == "None" and page("Details")["pageBinding"]["referenceScope"] == "CrossReport"
+    call("page", {**again, "keep_filters": True})
+    assert "acceptsFilterContext" not in page("Details")["pageBinding"]
+    call("page", {"action": "mobile_layout", "page": "Details"})
+    assert rj(back.parent / "mobile.json")["position"]["width"] == rj(back)["position"]["width"], "the phone layout stretched the button"
+    # a copied page: its visuals' filters, groups and interactions are its own
+    src = p.pages_dir / p.resolve_page(first)
+    vis = sorted((src / "visuals").glob("*/visual.json"))[:2]
+    keep = {f: f.read_bytes() for f in (*vis, src / "page.json")}
+    a, b = rj(vis[0]), rj(vis[1])
+    a["filterConfig"] = {"filters": [{**flt, "name": "vf1"}]}
+    b["parentGroupName"] = a["name"]
+    write_json(vis[0], a)
+    write_json(vis[1], b)
+    write_json(src / "page.json", {**rj(src / "page.json"), "visualInteractions": [{"source": a["name"], "target": b["name"], "type": "NoFilter"}]})
+    p.duplicate_page(first, "Copy2")
+    dst = p.pages_dir / p.resolve_page("Copy2")
+    new = {x.parent.name: rj(x) for x in (dst / "visuals").glob("*/visual.json")}
+    act = rj(dst / "page.json")["visualInteractions"][0]
+    assert act["source"] in new and act["target"] in new and new[act["target"]]["parentGroupName"] == act["source"]
+    assert new[act["source"]]["filterConfig"]["filters"][0]["name"] != "vf1" and all(k == v["name"] for k, v in new.items())
+    p.delete_page("Copy2")
+    for f, data in keep.items():
+        f.write_bytes(data)
+    # tooltip page to normal: fits the window again; the last visible page cannot be deleted
+    call("page", {"action": "tooltip", "page": "Tmp"})
+    call("page", {"action": "normal", "page": "Tmp"})
+    assert page("Tmp")["displayOption"] == "FitToPage"
+    call("page", {"action": "delete", "page": "Tmp"})
+    assert "only page readers can see" in fails("page", {"action": "delete", "page": first})
+    # a renamed column reaches the binding too
+    p.rename_references("column", "Sales", "Region", "Area")
+    text = json.dumps(page("Details"))
+    assert text.count('"Area"') == 2 and '"Region"' not in text
+    p.rename_references("column", "Sales", "Area", "Region")
+
+    # mistakes: refused, nothing changed
+    was = files()
+    for args, says in (({"action": "drillthrough", "page": "X", "fields": ["Sales[Total Sales]"]}, "not a column"),
+                       ({"action": "drillthrough", "page": "X", "fields": []}, "at least one column"),
+                       ({"action": "drillthrough", "page": "X", "fields": ["Sales[Nope]"]}, "Nope"),
+                       ({"action": "normal", "page": first}, "already a normal page")):
+        assert says in fails("page", args), args
+    for args, says in (({"page": first, "visual": chart, "tooltip_page": "Details"}, "not a tooltip page"),
+                       ({"page": first, "visual": chart, "tooltip_page": "Nowhere"}, "Page not found"),
+                       ({"page": "Tip", "visual": card["name"], "tooltip_page": "Tip"}, "its own page")):
+        assert says in fails("format_visual", args), args
+    assert files() == was, "a refused call changed files"
+    assert "only page readers can see" in fails("page", {"action": "tooltip", "page": first})
+    # a custom visual whose package cannot show tooltip pages is refused, one that can is not
+    for name, caps, ok in (("noTips", {}, False), ("tips", {"tooltips": {"supportedTypes": {"canvas": True}}}, True)):
+        f = p.report_dir / "CustomVisuals" / name / "resources" / f"{name}.pbiviz.json"
+        f.parent.mkdir(parents=True)
+        f.write_text(json.dumps({"capabilities": caps}), encoding="utf-8")
+        d = p.get_visual_json(first, chart)
+        d["visual"]["visualType"] = name
+        write_json(p._visual_path(p.resolve_page(first), chart), d)
+        args = {"page": first, "visual": chart, "tooltip_page": "Tip"}
+        assert call_json("format_visual", args)["ok"] if ok else "cannot show tooltip pages" in fails("format_visual", args)
+    write_json(p._visual_path(p.resolve_page(first), chart), before_chart)
+
+    # review: each problem is named
+    call("format_visual", {"page": first, "visual": chart, "tooltip_page": "Tip"})
+    r = call_json("page", {"action": "delete", "page": "Tip"})
+    assert len(r["tooltipsReset"]) == 1 and p.get_visual_json(first, chart) == before_chart, r
+    d = p.get_visual_json(first, chart)
+    d["visual"].setdefault("visualContainerObjects", {})["visualTooltip"] = [{"properties": {"show": lit(True), "type": lit("Canvas"), "section": lit("gone")}}]
+    write_json(p._visual_path(p.resolve_page(first), chart), d)
+    shutil.rmtree(back.parent)
+    call("page", {"action": "tooltip", "page": "Unused"})
+    dp = p.pages_dir / p.resolve_page("Details") / "page.json"
+    d = rj(dp)
+    d["filterConfig"]["filters"].pop()
+    d.pop("visibility")
+    write_json(dp, d)
+    text = str(nav())
+    for says in ("its tooltip page no longer exists", "lost their filter", "without a back button", "tooltip page that no visual uses", "visible in the page list"):
+        assert says in text, (says, text)
+    assert not [f for f in nav() if f["severity"] == "error"]
+    from pbi_bridge import check, quality
+    import contextlib
+    import io
+    said = io.StringIO()
+    with contextlib.redirect_stdout(said):
+        check.main([str(root)])
+    assert "its tooltip page no longer exists" in said.getvalue(), said.getvalue()
+    # damaged files do not stop these checks
+    (p.pages_dir / p.resolve_page("Unused") / "page.json").write_text("{", encoding="utf-8")
+    vis[0].write_text("{", encoding="utf-8")
+    meta = p._pages_meta()
+    meta["pageOrder"].append("nofolder")
+    p._save_pages_meta(meta)
+    assert "lost their filter" in str(quality.page_findings(p))
+    call("project", {"action": "set", "pbip_path": str(copy)})
+
+
 @test("check command: good projects pass, broken files fail, nothing to check is never a pass, nothing is changed")
 def t_check(tmp: Path):
     import contextlib
@@ -1484,6 +1655,7 @@ def main() -> int:
         t_schema_undo(tmp, copy)
         t_backup_ways(tmp)
         t_quality(tmp, copy)
+        t_pages(tmp, copy)
         t_check(tmp)
         t_save_complete(tmp)
         t_safe(tmp, copy)

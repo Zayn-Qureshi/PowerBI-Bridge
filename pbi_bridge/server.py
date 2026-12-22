@@ -1018,8 +1018,100 @@ def delete_page(page: str) -> dict:
     _project().resolve_page(page)
     p = _editable()
     b = p.backup(f"delete-page-{page}")
-    p.delete_page(page)
-    return _after_edit(p, b, {"deleted": page})
+    links = p.delete_page(page)
+    return _after_edit(p, b, {"deleted": page, **links})
+
+
+def _page_for(p: rpt.ReportProject, page: str, width: Optional[int], height: Optional[int], size: tuple[int, int]) -> str:
+    """The page with this name, or a new one."""
+    pid = p.page_or_none(page)
+    if pid is None:
+        return p.add_page(page, width or size[0], height or size[1])
+    if width or height:
+        p.update_page(pid, width=width, height=height)
+    return pid
+
+
+def _shows_field(p: rpt.ReportProject, exprs: list[dict], skip: str) -> list[str]:
+    """Visuals on other pages that show one of these columns."""
+    from .quality import field_refs
+    want = {(e["Column"]["Expression"]["SourceRef"]["Entity"].casefold(), e["Column"]["Property"].casefold()) for e in exprs}
+    out = []
+    for pid in p._pages_meta().get("pageOrder", []):
+        if pid == skip or p.page_kind(pid) == "Tooltip":
+            continue
+        for vf in sorted((p.pages_dir / pid / "visuals").glob("*/visual.json")):
+            d = rpt.read_json(vf)
+            v = d.get("visual") or {}
+            if "slicer" in (v.get("visualType") or "").lower():
+                continue
+            if any((t.casefold(), (f or "").casefold()) in want for t, f in field_refs(v.get("query"))):
+                out.append(f"{p._page_display(pid)}: {rpt._visual_title(d) or v.get('visualType')}")
+    return out
+
+
+@mcp.tool()
+def make_tooltip_page(page: str, fields: Optional[list[str]] = None, width: Optional[int] = None,
+                      height: Optional[int] = None) -> dict:
+    """Page that pops up when a chart is hovered: a new one (320x240), or an existing page turned into one. Then add
+    small visuals to it, and choose it for a chart with format_visual(tooltip_page=...). fields=['Table[Column]']:
+    also shown by itself on every visual that uses the column."""
+    pp = _project()
+    exprs = pp.binding_fields(fields, _resolver(pp))
+    known = pp.page_or_none(page)
+    if known:
+        pp.check_can_hide(known)
+    p = _editable()
+    b = p.backup(f"tooltip-page-{page}")
+    pid = _page_for(p, page, width, height, (320, 240))
+    p.bind_page(pid, "Tooltip", exprs)
+    w, h = p._page_size(pid)
+    out: dict = {"page": pid, "displayName": p._page_display(pid), "type": "Tooltip", "size": f"{w}x{h}"}
+    if w > 640 or h > 480:
+        out["note"] = f"{w}x{h} is large for a tooltip: it can cover the chart. Give width and height, e.g. 320 and 240."
+    return _after_edit(p, b, out)
+
+
+@mcp.tool()
+def make_drillthrough_page(page: str, fields: list[str], keep_filters: Optional[bool] = None, back_button: bool = True,
+                           width: Optional[int] = None, height: Optional[int] = None) -> dict:
+    """Detail page opened by right-clicking a data point > Drill through, filtered to that value: a new page, or an
+    existing one turned into one. fields=['Table[Column]']. keep_filters: the other filters of the source page
+    come along (default: yes, or as the page has it). Adds a back button unless the page has one."""
+    pp = _project()
+    exprs = pp.binding_fields(fields, _resolver(pp))
+    if not exprs:
+        raise rpt.ReportError("INVALID_ARGUMENT: fields: give at least one column, e.g. ['Sales[Region]'].")
+    known = pp.page_or_none(page)
+    if known:
+        pp.check_can_hide(known)
+    p = _editable()
+    b = p.backup(f"drillthrough-page-{page}")
+    pid = _page_for(p, page, width, height, (1280, 720))
+    p.bind_page(pid, "Drillthrough", exprs, keep_filters)
+    out: dict = {"page": pid, "displayName": p._page_display(pid), "type": "Drillthrough"}
+    if back_button and p.back_button(pid) is None:
+        out["backButton"] = p.add_back_button(pid)
+    out["reachedFrom"] = _shows_field(p, exprs, pid)[:20]
+    if not out["reachedFrom"]:
+        out["warning"] = "No visual on another page shows these columns yet, so nobody can drill through to this page."
+    return _after_edit(p, b, out)
+
+
+@mcp.tool()
+def make_normal_page(page: str) -> dict:
+    """Turn a tooltip or drillthrough page back into a normal, visible page. Its visuals stay."""
+    pid = _project().resolve_page(page)
+    if _project().page_kind(pid) is None:
+        raise rpt.ReportError(f"INVALID_ARGUMENT: {page!r} is already a normal page.")
+    p = _editable()
+    b = p.backup(f"normal-page-{page}")
+    p.bind_page(pid, None)
+    out = {"page": pid, "type": "normal"}
+    used = [f"{p._page_display(k['page'])}: {k['visual']}" for k in p.links() if k["target"] == pid and k["how"] == "tooltip"]
+    if used:
+        out["note"] = f"Still chosen as tooltip by {used}: clear it with format_visual(tooltip_page='')."
+    return _after_edit(p, b, out)
 
 
 @mcp.tool()
@@ -1125,9 +1217,11 @@ def format_visual(page: str, visual: str, title: Optional[str] = None, show_titl
                   title_font_size: Optional[int] = None, title_color: Optional[str] = None,
                   background_color: Optional[str] = None, border_color: Optional[str] = None,
                   data_color: Optional[str] = None, data_labels: Optional[bool] = None,
-                  legend: Optional[str] = None, alt_text: Optional[str] = None) -> dict:
+                  legend: Optional[str] = None, alt_text: Optional[str] = None,
+                  tooltip_page: Optional[str] = None) -> dict:
     """Format a visual. Colours are hex ('#1F77B4'). legend: 'Top' | 'Bottom' | 'Left' | 'Right' | 'TopCenter' | 'off'.
-    alt_text: what the visual shows, for screen readers (at most 250 characters, '' removes it)."""
+    alt_text: what the visual shows, for screen readers (at most 250 characters, '' removes it).
+    tooltip_page: tooltip page to show on hover (made with page(action='tooltip')); '' = Power BI's own tooltip."""
     if alt_text is not None and len(alt_text.strip()) > 250:
         raise ValueError(f"INVALID_ARGUMENT: alt_text has {len(alt_text.strip())} characters; Power BI allows 250.")
     for what, c in (("title_color", title_color), ("background_color", background_color),
@@ -1139,7 +1233,9 @@ def format_visual(page: str, visual: str, title: Optional[str] = None, show_titl
     b = p.backup("format-visual")
     res = p.format_visual(page, visual, title, show_title, title_font_size, background_color, border_color,
                           data_color, data_labels, legend, title_color, alt_text)
-    return _after_edit(p, b, {"formatting": res})
+    note = p.set_tooltip_page(page, visual, tooltip_page) if tooltip_page is not None else None
+    return _after_edit(p, b, {"formatting": res, **({"tooltipPage": tooltip_page or "none"} if tooltip_page is not None else {}),
+                              **({"warning": note} if note else {})})
 
 
 @mcp.tool()
@@ -1176,8 +1272,9 @@ def auto_layout(page: str, columns: int = 2, header_height: int = 0, template: O
     if template:
         from .design import layout_page
         lay = layout_page(p, page, template)
-        return _after_edit(p, b, {"layout": lay["placed"], **({"warnings": lay["warnings"]} if lay["warnings"] else {})})
-    return _after_edit(p, b, {"layout": p.auto_layout(page, columns, header_height=header_height)})
+        return _after_edit(p, b, {"layout": lay["placed"] + p.fit_back_button(p.resolve_page(page)), **({"warnings": lay["warnings"]} if lay["warnings"] else {})})
+    placed = p.auto_layout(page, columns, header_height=header_height)
+    return _after_edit(p, b, {"layout": placed + p.fit_back_button(p.resolve_page(page))})
 
 
 # ---------------------------------------------------------------- report: filters

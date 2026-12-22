@@ -416,7 +416,7 @@ REPORT_EDIT_TOOLS = {
     "set_visual_fields", "remove_visual_field", "change_visual_type", "move_visual", "format_visual", "set_visual_json",
     "delete_visual", "auto_layout", "add_filter", "remove_filter", "install_custom_visual", "reset_report_state",
     "color_by_measure", "style_slicer", "apply_theme", "theme_from_image", "set_page_background",
-    "generate_mobile_layout", "rollback_report",
+    "generate_mobile_layout", "rollback_report", "make_tooltip_page", "make_drillthrough_page", "make_normal_page",
 }
 
 

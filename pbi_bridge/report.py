@@ -748,6 +748,7 @@ class ReportProject:
                 "position": i, "name": pid, "displayName": p.get("displayName"),
                 "size": f"{p.get('width')}x{p.get('height')}", "hidden": p.get("visibility") == "HiddenInViewMode",
                 "visuals": len(list((self.pages_dir / pid / "visuals").glob("*/visual.json"))),
+                **({"type": self.page_kind(pid)} if self.page_kind(pid) else {}),
             })
         return {
             "project": str(self.pbip), "reportFolder": str(self.report_dir),
@@ -867,16 +868,240 @@ class ReportProject:
         write_json(pj, p)
         return p
 
-    def delete_page(self, page: str) -> None:
+    # ---- tooltip and drillthrough pages
+
+    def page_kind(self, pid: str) -> Optional[str]:
+        """'Tooltip', 'Drillthrough' or None for a normal page."""
+        d = self.page_json(pid)
+        kind = d.get("type") or (d.get("pageBinding") or {}).get("type")
+        return kind if kind in ("Tooltip", "Drillthrough") else None
+
+    def page_json(self, pid: str) -> dict:
+        """page.json, or {} when it is missing or damaged (validate names that problem)."""
+        try:
+            d = read_json(self.pages_dir / pid / "page.json")
+        except (OSError, ValueError):
+            return {}
+        return d if isinstance(d, dict) else {}
+
+    def visible_pages(self, but: str) -> list[str]:
+        return [x for x in self._pages_meta().get("pageOrder", [])
+                if x != but and self.page_json(x).get("visibility", "") != "HiddenInViewMode" and self.page_json(x)]
+
+    def page_or_none(self, page: str) -> Optional[str]:
+        try:
+            return self.resolve_page(page)
+        except ReportError:
+            return None
+
+    def check_can_hide(self, pid: str) -> None:
+        if not self.visible_pages(but=pid):
+            raise ReportError(f"INVALID_ARGUMENT: {self._page_display(pid)!r} is the only page readers can see, and tooltip "
+                              "and drillthrough pages are hidden from the page list. Use another name to create a new page.")
+
+    def binding_fields(self, fields: Any, resolver: Resolver) -> list[dict]:
+        """Checked field expressions for a tooltip or drillthrough page: columns only."""
+        out = []
+        for spec in [fields] if isinstance(fields, str) else list(fields or []):
+            expr, _, _ = self.field_expr(spec, resolver)
+            if "Column" not in expr:
+                raise ReportError(f"INVALID_ARGUMENT: {spec} is not a column. These pages open for one value of a column, "
+                                  "such as 'Sales[Region]'.")
+            if expr not in out:
+                out.append(expr)
+        return out
+
+    def _unbind(self, d: dict) -> None:
+        """Make a page normal again: its binding, and the filters that belong to it, are gone."""
+        bound = {x.get("boundFilter") for x in (d.pop("pageBinding", None) or {}).get("parameters", [])}
+        if d.pop("type", None) == "Tooltip" and d.get("displayOption") == "ActualSize":
+            d["displayOption"] = "FitToPage"
+        fc = d.get("filterConfig")
+        if fc and bound:
+            fc["filters"] = [f for f in fc.get("filters", []) if f.get("name") not in bound]
+            if not fc["filters"]:
+                fc.pop("filters")
+            if not fc:
+                d.pop("filterConfig")
+
+    def bind_page(self, pid: str, kind: Optional[str], exprs: list[dict] = (), keep_filters: Optional[bool] = None) -> None:
+        """Make a page a 'Tooltip' or 'Drillthrough' page for these fields, or normal again (None), the way Desktop
+        writes it: one filter without a value per field, and a binding that names it. Its visuals stay, and so do a
+        drillthrough page's other settings. keep_filters None: as it is (on for a new one)."""
+        pj = self.pages_dir / pid / "page.json"
+        d = read_json(pj)
+        before = d.get("pageBinding") or {}
+        before = before if before.get("type") == kind == "Drillthrough" else {}
+        self._unbind(d)
+        if kind is None:
+            d.pop("visibility", None)
+            write_json(pj, d)
+            return
+        binding: dict[str, Any] = {"name": new_id(), "type": kind}
+        for expr in exprs:
+            name = new_id()
+            d.setdefault("filterConfig", {}).setdefault("filters", []).append(
+                {"name": name, "field": expr, "type": "Categorical", "howCreated": "Drillthrough"})
+            binding.setdefault("parameters", []).append({"name": new_id(), "boundFilter": name, "fieldExpr": expr})
+        for k in ("acceptsFilterContext", "referenceScope"):
+            if k in before:
+                binding[k] = before[k]
+        if kind == "Drillthrough" and keep_filters is not None:
+            binding.pop("acceptsFilterContext", None)
+            if not keep_filters:
+                binding["acceptsFilterContext"] = "None"
+        if kind == "Tooltip":
+            d["displayOption"] = "ActualSize"
+        d.update({"pageBinding": binding, "visibility": "HiddenInViewMode", "type": kind})
+        write_json(pj, d)
+        meta = self._pages_meta()
+        if meta.get("activePageName") == pid:   # the report would open on a page readers do not see
+            meta["activePageName"] = self.visible_pages(but=pid)[0]
+            self._save_pages_meta(meta)
+
+    def back_button(self, pid: str) -> Optional[Path]:
+        for vj in sorted((self.pages_dir / pid / "visuals").glob("*/visual.json")):
+            link = visual_link(read_json(vj))
+            if link and link["type"] == "Back":
+                return vj
+        return None
+
+    def add_back_button(self, pid: str, size: float = 40) -> str:
+        x, y, w, h, _ = self.place(pid, size, size)
+        vid, z = new_id(), self._next_z(pid)
+        write_json(self.pages_dir / pid / "visuals" / vid / "visual.json", {
+            "$schema": self.schemas()["visual"], "name": vid,
+            "position": {"x": x, "y": y, "z": z, "height": h, "width": w, "tabOrder": z},
+            # without an icon of its own Desktop draws an empty box
+            "visual": {"visualType": "actionButton", "objects": {
+                "icon": [{"properties": {"shapeType": lit("back")}, "selector": {"id": "default"}}],
+                "outline": [{"properties": {"show": lit(False)}}]}, "visualContainerObjects": {
+                "visualLink": [{"properties": {"show": lit(True), "type": lit("Back")}}],
+                "background": [{"properties": {"show": lit(False)}}],
+                "general": [{"properties": {"altText": lit("Back to the previous page")}}]}}})
+        return vid
+
+    def fit_back_button(self, pid: str) -> list[dict]:
+        """After a layout of a drillthrough page: the back button goes to the top left corner in its own size, and
+        what is there makes room for it. A button in a group stays with its group."""
+        vj = self.back_button(pid) if self.page_kind(pid) == "Drillthrough" else None
+        d = read_json(vj) if vj else {}
+        if vj is None or d.get("parentGroupName"):
+            return []
+        pos = d.setdefault("position", {})
+        w, h = pos.get("width", 40), pos.get("height", 40)
+        pos.update({"x": 16.0, "y": 16.0})
+        write_json(vj, d)
+        moved = [{"visual": "back button", "x": 16, "y": 16, "width": int(w), "height": int(h)}]
+        for other in (self.pages_dir / pid / "visuals").glob("*/visual.json"):
+            o = read_json(other)
+            q = o.get("position", {})
+            if other == vj or o.get("parentGroupName") or q.get("x", 0) >= 16 + w or q.get("y", 0) >= 16 + h \
+                    or q.get("width", 0) - (16 + w + 8 - q.get("x", 0)) < 60 or q.get("x", 0) + q.get("width", 0) <= 16 or q.get("y", 0) + q.get("height", 0) <= 16:
+                continue
+            shift = 16 + w + 8 - q["x"]
+            q["x"], q["width"] = q["x"] + shift, q["width"] - shift
+            write_json(other, o)
+            moved.append({"visual": _visual_title(o) or o.get("visual", {}).get("visualType"),
+                          **{k: int(q[k]) for k in ("x", "y", "width", "height")}})
+        return moved
+
+    def custom_capabilities(self, visual_type: str) -> Optional[dict]:
+        """What a custom visual in the report says it can do; None when its package is not in the report."""
+        for f in (self.report_dir / "CustomVisuals" / visual_type / "resources").glob("*.pbiviz.json"):
+            try:
+                return read_json(f).get("capabilities") or {}
+            except (OSError, ValueError, AttributeError):
+                return None
+        return None
+
+    def set_tooltip_page(self, page: str, visual: str, tooltip_page: str) -> Optional[str]:
+        """Show a tooltip page when a visual is hovered; '' goes back to Power BI's own tooltip. Returns a warning."""
+        pid = self.resolve_page(page)
+        vp = self._visual_path(pid, visual)
+        d = read_json(vp)
+        v = d.setdefault("visual", {})
+        vco = v.setdefault("visualContainerObjects", {})
+        note = None
+        if not tooltip_page.strip():
+            for e in vco.get("visualTooltip", []):
+                for k in ("type", "section"):
+                    e.get("properties", {}).pop(k, None)
+                if list(e.get("properties", {})) == ["show"]:
+                    e["properties"] = {}
+            vco["visualTooltip"] = [e for e in vco.get("visualTooltip", []) if e.get("properties")]
+            if not vco["visualTooltip"]:
+                del vco["visualTooltip"]
+            if not vco:
+                del v["visualContainerObjects"]
+        else:
+            target = self.resolve_page(tooltip_page)
+            if target == pid:
+                raise ReportError("INVALID_ARGUMENT: a visual cannot show its own page as its tooltip.")
+            if self.page_kind(target) != "Tooltip":
+                raise ReportError(f"INVALID_ARGUMENT: {self._page_display(target)!r} is not a tooltip page. Make it one first: "
+                                  "page(action='tooltip', page=...).")
+            vt = v.get("visualType") or ""
+            caps = self.custom_capabilities(vt)
+            if caps is not None and not ((caps.get("tooltips") or {}).get("supportedTypes") or {}).get("canvas"):
+                raise ReportError(f"INVALID_ARGUMENT: the custom visual {re.sub(r'[0-9A-F]{32}$', '', vt)} cannot show tooltip pages "
+                                  "(its package does not support them). Use a built-in visual, or add that to the visual.")
+            if vt in ("textbox", "shape", "basicShape", "image", "slicer", "listSlicer", "textSlicer"):
+                note = f"A {vt} has no data points to hover, so its tooltip page may never show."
+            entries = vco.setdefault("visualTooltip", [])
+            e = next((e for e in entries if "selector" not in e), None)
+            if e is None:
+                e = {"properties": {}}
+                entries.insert(0, e)
+            e.setdefault("properties", {}).update({"show": lit(True), "type": lit("Canvas"), "section": lit(target)})
+        write_json(vp, d)
+        return note
+
+    def links(self) -> list[dict]:
+        """Every visual that opens another page: {page, visual, file, how: tooltip | drillthrough | navigation, target}.
+        A target chosen by a formula (fx) is left out."""
+        out = []
+        for pid in self._pages_meta().get("pageOrder", []):
+            for vj in sorted((self.pages_dir / pid / "visuals").glob("*/visual.json")):
+                try:
+                    d = read_json(vj)
+                except (OSError, ValueError):
+                    continue   # validate names it
+                tip = _object_text(d, "visualTooltip", "section")
+                if tip and _object_text(d, "visualTooltip", "type") == "Canvas":
+                    out.append({"page": pid, "visual": d.get("name"), "file": vj, "how": "tooltip", "target": tip})
+                link = visual_link(d)
+                if link and link["target"]:
+                    out.append({"page": pid, "visual": d.get("name"), "file": vj, "how": link["how"], "target": link["target"]})
+        return out
+
+    def delete_page(self, page: str) -> dict:
+        """Returns what pointed at the page: tooltips are set back to normal, buttons only named."""
         pid = self.resolve_page(page)
         meta = self._pages_meta()
         if len(meta.get("pageOrder", [])) <= 1:
             raise ReportError("A report must keep at least one page.")
+        visible = self.visible_pages(but=pid)
+        if not visible:
+            raise ReportError("INVALID_ARGUMENT: this is the only page readers can see; the others are hidden. Show another "
+                              "page first: page(action='update', hidden=False), or page(action='normal').")
+        out: dict[str, list] = {}
+        for k in self.links():
+            if k["target"] != pid or k["page"] == pid:
+                continue
+            d = read_json(k["file"])
+            name = f"{self._page_display(k['page'])}: {_visual_title(d) or d.get('visual', {}).get('visualType')}"
+            if k["how"] == "tooltip":
+                self.set_tooltip_page(k["page"], k["visual"], "")
+                out.setdefault("tooltipsReset", []).append(name)
+            else:
+                out.setdefault("buttonsWithoutPage", []).append(name)
         shutil.rmtree(self.pages_dir / pid)
         meta["pageOrder"] = [x for x in meta["pageOrder"] if x != pid]
         if meta.get("activePageName") == pid:
-            meta["activePageName"] = meta["pageOrder"][0]
+            meta["activePageName"] = visible[0]
         self._save_pages_meta(meta)
+        return out
 
     def set_page_order(self, pages: list[str]) -> list[str]:
         meta = self._pages_meta()
@@ -899,15 +1124,30 @@ class ReportProject:
         pj = self.pages_dir / nid / "page.json"
         p = read_json(pj)
         p["name"], p["displayName"] = nid, new_display_name
+        # names of filters and of a tooltip/drillthrough binding must be unique in the whole report
+        renamed = {}
+        for f in (p.get("filterConfig") or {}).get("filters", []):
+            renamed[f.get("name")] = f["name"] = new_id()
+        if p.get("pageBinding"):
+            p["pageBinding"]["name"] = new_id()
+            for x in p["pageBinding"].get("parameters", []):
+                x["name"] = new_id()
+                if x.get("boundFilter") in renamed:
+                    x["boundFilter"] = renamed[x["boundFilter"]]
+        ids = {vj.parent.name: new_id() for vj in (self.pages_dir / nid / "visuals").glob("*/visual.json")}
+        for x in p.get("visualInteractions") or []:   # which visual filters which: the copy's own visuals
+            for k in ("source", "target"):
+                x[k] = ids.get(x.get(k), x.get(k))
         write_json(pj, p)
-        for vdir in list((self.pages_dir / nid / "visuals").glob("*")):
-            vj = vdir / "visual.json"
-            if not vj.is_file():
-                continue
-            vid = new_id()
-            d = read_json(vj)
+        for old, vid in ids.items():
+            vdir = self.pages_dir / nid / "visuals" / old
+            d = read_json(vdir / "visual.json")
             d["name"] = vid
-            write_json(vj, d)
+            if d.get("parentGroupName") in ids:
+                d["parentGroupName"] = ids[d["parentGroupName"]]
+            for f in (d.get("filterConfig") or {}).get("filters", []):
+                f["name"] = new_id()
+            write_json(vdir / "visual.json", d)
             vdir.rename(vdir.parent / vid)
         meta = self._pages_meta()
         meta["pageOrder"].insert(meta["pageOrder"].index(pid) + 1, nid)
@@ -1162,6 +1402,9 @@ class ReportProject:
         size; on a full page it goes over the others but stays ON the page, with a note saying so.
         Returns (x, y, width, height, note)."""
         pw, ph = self._page_size(pid)
+        if (w > pw - 20 or h > ph - 20) and not any((self.pages_dir / pid / "visuals").glob("*/visual.json")):
+            ww, hh = min(float(w), pw - 20.0), min(float(h), ph - 20.0)   # the first visual of a small (tooltip) page
+            return 10.0, 10.0, ww, hh, f"Made {ww:g}x{hh:g} to fit the {pw}x{ph} page."
         for f in (1.0, 0.75, 0.5):
             # the asked size first; smaller only when it doesn't fit (never below 120x80 when shrinking)
             ww, hh = (float(w), float(h)) if f == 1.0 else (max(min(w, 120.0), w * f), max(min(h, 80.0), h * f))
@@ -1195,7 +1438,8 @@ class ReportProject:
         top = [i for i in items if i[1].get("visual", {}).get("visualType") == "textbox"]
         slicers = [i for i in items if i[1].get("visual", {}).get("visualType") == "slicer"]
         cards = [i for i in items if i[1].get("visual", {}).get("visualType") in ("card", "cardVisual", "multiRowCard", "kpi")]
-        rest = [i for i in items if i not in top and i not in slicers and i not in cards]
+        rest = [i for i in items if i not in top and i not in slicers and i not in cards
+                and i[1].get("visual", {}).get("visualType") != "actionButton"]   # a button keeps its size and place
         y = margin + header_height
         result = []
 
@@ -1344,6 +1588,9 @@ class ReportProject:
         if len(new) == len(fl):
             return False
         d["filterConfig"]["filters"] = new
+        binding = d.get("pageBinding") or {}
+        if any(x.get("boundFilter") == filter_name for x in binding.get("parameters", [])):
+            binding["parameters"] = [x for x in binding["parameters"] if x.get("boundFilter") != filter_name]
         write_json(target, d)
         return True
 
@@ -1484,6 +1731,29 @@ def _visual_title(d: dict) -> str:
         return expr.strip("'").replace("''", "'")
     except (KeyError, IndexError, TypeError):
         return ""
+
+
+def _object_text(d: dict, group: str, prop: str) -> Optional[str]:
+    """A plain text setting of a visual's container, e.g. visualTooltip.section; None if unset or a formula."""
+    for e in ((d.get("visual") or {}).get("visualContainerObjects") or {}).get(group) or []:
+        value = (e.get("properties") or {}).get(prop)
+        text = value.get("expr", {}).get("Literal", {}).get("Value") if isinstance(value, dict) else None
+        if text is not None:
+            return str(text)[1:-1].replace("''", "'") if str(text)[:1] == "'" else str(text)
+    return None
+
+
+def visual_link(d: dict) -> Optional[dict]:
+    """What clicking a visual does: {type, how, target}, None when it has no action. Desktop leaves the type out
+    for a Back button."""
+    if _object_text(d, "visualLink", "show") != "true":
+        return None
+    kind = _object_text(d, "visualLink", "type")
+    typed = any("type" in (e.get("properties") or {}) for e in d["visual"]["visualContainerObjects"]["visualLink"])
+    kind = kind or ("(fx)" if typed else "Back")
+    how, prop = {"Drillthrough": ("drillthrough", "drillthroughSection"),
+                 "PageNavigation": ("navigation", "navigationSection")}.get(kind, (kind, ""))
+    return {"type": kind, "how": how, "target": _object_text(d, "visualLink", prop) if prop else None}
 
 
 _SCHEMA_CACHE: dict[str, dict] = {}

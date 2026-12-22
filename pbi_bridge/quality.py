@@ -158,6 +158,63 @@ def field_findings(p: rpt.ReportProject, pid: Optional[str], model_fields: dict[
     return out
 
 
+# ---------------------------------------------------------------- tooltip and drillthrough pages
+
+def page_findings(p: rpt.ReportProject) -> list[dict]:
+    """Links to pages that are gone, and tooltip or drillthrough pages that nobody can reach or leave."""
+    order = p._pages_meta().get("pageOrder", [])
+    links = p.links()
+    out = []
+
+    def add(severity: str, pid: str, issue: str, fix: str, **more: Any) -> None:
+        out.append({"page": p._page_display(pid), "severity": severity, "category": "navigation", "issue": issue,
+                    "fix": fix, **more})
+
+    for k in links:
+        if k["target"] not in order:
+            what = {"tooltip": "its tooltip page", "drillthrough": "the page it drills through to"}.get(k["how"], "the page it opens")
+            fix = ("Choose another one, or '' for Power BI's own: format_visual(tooltip_page='')." if k["how"] == "tooltip"
+                   else "Choose another page for the button, or delete it.")
+            add("warn", k["page"], f"{what} no longer exists", fix, visual=_label(read_json(k["file"])), file=str(k["file"]))
+    # columns shown by visuals, per page: only those can be drilled from, or bring up a tooltip page by themselves
+    def visual_of(vf: Path) -> dict:
+        try:
+            return read_json(vf).get("visual") or {}
+        except (OSError, ValueError, AttributeError):
+            return {}   # validate names a damaged file
+
+    shown = {pid: {(t.casefold(), (f or "").casefold()) for vf in (p.pages_dir / pid / "visuals").glob("*/visual.json")
+                   for v in [visual_of(vf)] if "slicer" not in (v.get("visualType") or "").lower()
+                   for t, f in field_refs(v.get("query"))} for pid in order}
+    for pid in order:
+        kind = p.page_kind(pid)
+        if not kind:
+            continue
+        d = p.page_json(pid)
+        params = (d.get("pageBinding") or {}).get("parameters", [])
+        fields = {(t.casefold(), (f or "").casefold()) for x in params for t, f in field_refs(x.get("fieldExpr"))}
+        elsewhere = any(fields & cols for other, cols in shown.items() if other != pid)
+        filters = {f.get("name") for f in (d.get("filterConfig") or {}).get("filters", [])}
+        lost = [x for x in params if x.get("boundFilter") and x["boundFilter"] not in filters]
+        remake = f"Set its fields again: page(action='{kind.lower()}', page=..., fields=[...])."
+        if lost:
+            add("warn", pid, f"{len(lost)} field(s) of this {kind.lower()} page have lost their filter", remake)
+        linked = any(k["target"] == pid for k in links)
+        if kind == "Drillthrough":
+            if not params:
+                add("warn", pid, "drillthrough page without a field: nothing can drill through to it", remake)
+            elif not elsewhere and not linked and d["pageBinding"].get("referenceScope") != "CrossReport":
+                add("warn", pid, "no visual on another page shows the fields of this drillthrough page, so nobody can reach it",
+                    "Show one of its fields in a chart or table, or choose another field.")
+            if p.back_button(pid) is None:
+                add("info", pid, "drillthrough page without a back button", "page(action='drillthrough') adds one.")
+        elif not linked and not elsewhere:
+            add("info", pid, "tooltip page that no visual uses", "Choose it for a chart: format_visual(tooltip_page='...').")
+        if d.get("visibility") != "HiddenInViewMode":
+            add("info", pid, f"{kind.lower()} page is visible in the page list", "Hide it: page(action='update', hidden=True).")
+    return out
+
+
 # ---------------------------------------------------------------- measures
 
 _NUMERIC = {"int64", "double", "decimal"}
