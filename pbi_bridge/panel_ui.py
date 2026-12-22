@@ -90,7 +90,9 @@ async function overview(m){
   <div class="card row" style="margin-top:18px"><div><b>Safe mode</b> <span id="smp"></span><div class="muted small">When on, AI apps can look at and check your reports but cannot change, save or refresh them. Works at once, no restart needed.</div></div>
     <span class="spacer"></span><button class="btn" id="sm" disabled>...</button></div>`;
   const sm=on=>{const b=$("#sm");if(!b)return;b.disabled=false;b.textContent=on?"Turn off":"Turn on";$("#smp").innerHTML=on?'<span class="pill ok">On</span>':'<span class="pill off">Off</span>';
-    b.onclick=async()=>{sm(await call("set_safe_mode",!on));toast(on?"Safe mode is off: AI apps can edit again.":"Safe mode is on: AI apps can only look.")}};
+    // the same button turns it off again: ignore clicks for a moment, so a double-click cannot undo the first one
+    b.onclick=async()=>{b.disabled=true;let now;try{now=await call("set_safe_mode",!on)}catch(e){b.disabled=false;throw e}
+      sm(now);b.disabled=true;setTimeout(()=>b.disabled=false,1500);toast(on?"Safe mode is off: AI apps can edit again.":"Safe mode is on: AI apps can only look.")}};
   call("safe_mode").then(sm).catch(()=>{});
   $("#rd").onclick=()=>call("open_readme");
   $("#cu").onclick=async e=>{const b=e.currentTarget;busy(b,1);try{const u=await call("check_update");
