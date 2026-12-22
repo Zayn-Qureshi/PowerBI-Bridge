@@ -282,7 +282,20 @@ class ReportProject:
                     report_dir = (self.root / art["report"]["path"]).resolve()
         except (json.JSONDecodeError, OSError):
             pass
-        self.report_dir = report_dir or self.root / f"{self.name}.Report"
+        self._use(report_dir or self.root / f"{self.name}.Report")
+
+    @classmethod
+    def from_report_folder(cls, folder: str | Path) -> "ReportProject":
+        """A <Name>.Report folder without a .pbip, as Fabric's Git integration stores it. Only for reading: Desktop
+        opens it through its definition.pbir."""
+        p = cls.__new__(cls)
+        folder = Path(folder).resolve()
+        p.pbip, p.name, p.root = folder / "definition.pbir", folder.stem, folder.parent
+        p._use(folder)
+        return p
+
+    def _use(self, report_dir: Path) -> None:
+        self.report_dir = report_dir
         if not self.report_dir.is_dir():
             raise ReportError(f"Report folder not found: {self.report_dir}")
         self.definition = self.report_dir / "definition"
@@ -1427,26 +1440,29 @@ class ReportProject:
 
     # ------------------------------------------------------------ validation
 
-    def validate(self, fetch_schemas: bool = True) -> dict:
+    def validate(self, fetch_schemas: bool = True, limit: int = 50) -> dict:
         """Checks every JSON file parses, ids match folders, pageOrder is consistent; optionally JSON-schema validates."""
         problems = []
         files = 0
+        bad: set[Path] = set()
         for f in self.definition.rglob("*.json"):
             files += 1
             try:
                 read_json(f)
             except Exception as e:
+                bad.add(f)
                 problems.append(f"{f.relative_to(self.report_dir)}: invalid JSON ({e})")
-        meta = self._pages_meta()
+        known_order = self.pages_dir / "pages.json" not in bad
+        meta = self._pages_meta() if known_order else {}
         for pid in meta.get("pageOrder", []):
             if not (self.pages_dir / pid / "page.json").is_file():
                 problems.append(f"pages.json lists missing page {pid}")
         for pdir in (self.pages_dir.iterdir() if self.pages_dir.is_dir() else []):
             if not (pdir / "page.json").is_file():
                 continue
-            if pdir.name not in meta.get("pageOrder", []):
+            if known_order and pdir.name not in meta.get("pageOrder", []):
                 problems.append(f"page {pdir.name} is not in pages.json pageOrder")
-            if read_json(pdir / "page.json").get("name") != pdir.name:
+            if pdir / "page.json" not in bad and read_json(pdir / "page.json").get("name") != pdir.name:
                 problems.append(f"page {pdir.name}: 'name' does not match folder")
             for vj in (pdir / "visuals").glob("*/visual.json"):
                 try:
@@ -1455,14 +1471,11 @@ class ReportProject:
                 except Exception:
                     pass
         schema_checked = 0
-        if fetch_schemas and not problems:
-            try:
-                schema_checked, schema_problems = _schema_validate(self.definition)
-                problems.extend(schema_problems)
-            except Exception as e:
-                problems.append(f"(schema check skipped: {e})")
+        if fetch_schemas and not bad:
+            schema_checked, schema_problems = _schema_validate(self.definition)
+            problems.extend(schema_problems)
         return {"ok": not [p for p in problems if not p.startswith("(")], "files": files,
-                "schemaValidated": schema_checked, "problems": problems[:50]}
+                "schemaValidated": schema_checked, "problems": problems[:limit], **({"unreadable": len(bad)} if bad else {})}
 
 
 def _visual_title(d: dict) -> str:
@@ -1525,14 +1538,34 @@ def _schema_text(rel: Any, e: Any) -> str:
 
 
 def _schema_validate(definition: Path) -> tuple[int, list[str]]:
+    """How many files were checked, and the problems; one in brackets is a file format that could not be checked."""
+    import urllib.error
+
     problems = []
     checked = 0
-    for f in definition.rglob("*.json"):
-        errs = _schema_errors(read_json(f))
+    skipped: dict[str, list] = {}   # schema url -> [files, reason]
+    timeout = 15.0
+    for f in sorted(definition.rglob("*.json")):
+        d = read_json(f)
+        url = str(d.get("$schema")) if isinstance(d, dict) else ""
+        if url in skipped:
+            skipped[url][0] += 1
+            continue
+        try:
+            errs = _schema_errors(d, timeout)
+        except Exception as e:   # noqa: BLE001  (offline, or a schema that is not published)
+            _VALIDATORS.pop(url, None)   # it may hold a part that could not be downloaded
+            skipped[url] = [1, f"{type(e).__name__}: {str(e)[:120]}"]
+            reason = e.__cause__ or e.__context__ or e
+            if not isinstance(e, urllib.error.HTTPError) and not isinstance(reason, urllib.error.HTTPError):
+                timeout = 2.0   # no internet: do not wait long for each of the others
+            continue
         if errs is None:
             continue
         checked += 1
         problems += [_schema_text(f.relative_to(definition.parent), e) for e in errs[:3]]
+    problems += [f"(schema check skipped for {n} file(s) with {url.split('json-schemas/')[-1]}: {why})"
+                 for url, (n, why) in skipped.items()]
     return checked, problems
 
 

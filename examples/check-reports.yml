@@ -1,0 +1,45 @@
+# Checks the Power BI projects in a repository on every pull request and every push to main.
+# Copy this file to .github/workflows/check-reports.yml in the repository with your .pbip files.
+# Problems show up on the pull request. Needs PowerBI-Bridge 1.5.0 or later; no Power BI Desktop, no sign-in.
+name: Check Power BI reports
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BRIDGE_VERSION: "1.5.0"   # a fixed version, so a new release never changes your results unasked
+  REPORTS: "."              # a folder to search, or one .pbip file
+  FAIL_ON: "error"          # or "warning"
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get PowerBI-Bridge
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "bridge"
+          $zip = "PowerBI-Bridge-$env:BRIDGE_VERSION-windows.zip"
+          gh release download "v$env:BRIDGE_VERSION" --repo Zayn-Qureshi/PowerBI-Bridge --pattern $zip --pattern SHA256SUMS.txt --dir $dir
+          if ($LASTEXITCODE) { exit 1 }
+          $line = Select-String -Path "$dir/SHA256SUMS.txt" -SimpleMatch $zip
+          $want = if ($line) { ($line.Line -split "\s+")[0] } else { "missing" }
+          if ((Get-FileHash "$dir/$zip" -Algorithm SHA256).Hash -ne $want) { Write-Output "::error::The download does not match its checksum"; exit 1 }
+          Expand-Archive "$dir/$zip" -DestinationPath $dir
+
+      - name: Check the reports
+        shell: pwsh
+        run: |
+          & "$env:RUNNER_TEMP/bridge/PowerBI-Bridge/PowerBI-Bridge.exe" --check $env:REPORTS --fail-on $env:FAIL_ON --all
+          exit $LASTEXITCODE

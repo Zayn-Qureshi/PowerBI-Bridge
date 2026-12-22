@@ -99,6 +99,27 @@ Windows SmartScreen or antivirus may warn about the unsigned exe on first start;
 
 `lib\` holds the Analysis Services client DLLs that are bundled into the exe (`get_libs.py` downloads them; they are not in the repository). `manifest.json` is regenerated from the live tool list on every build.
 
+## Check reports automatically
+
+`PowerBI-Bridge.exe --check <folder or .pbip>` checks Power BI projects from their files. It needs no Power BI Desktop
+and changes nothing, so it can run on GitHub for every pull request. Copy
+[examples/check-reports.yml](examples/check-reports.yml) to `.github/workflows/` in the repository with your reports
+(from version 1.5.0).
+
+| Fails the check | Only a warning or suggestion |
+|---|---|
+| Unfinished merges, invalid JSON, files that break Microsoft's report format | R and Python visuals |
+| Model files (TMDL, `model.bim`) that Microsoft's own library refuses | Model keywords newer than that library |
+| A measure defined twice | Overlapping visuals, saved slicer selections, contrast |
+| Visuals or filters that use a table, column or measure the model does not have | Alt text, descriptions, number formats |
+
+- Options: `--fail-on warning` (warnings fail too), `--all` (show suggestions), `--json`.
+- Exit code: 0 passed, 1 problems found, 2 a project could not be checked (for example no project found, or the old
+  PBIR-Legacy format).
+- **Not checked:** DAX formulas and data (they need the running model), `.pbix` files, and fields of a report that uses
+  a published model.
+- What it had to leave out, such as the format check without internet, is always listed as a note.
+
 ## Files
 
 | File | What it does |
@@ -112,6 +133,7 @@ Windows SmartScreen or antivirus may warn about the unsigned exe on first start;
 | `pbi_bridge/perf.py` | `performance_audit`, animation measuring and the animation lint |
 | `pbi_bridge/design.py` | Design checks for `review_report`, `auto_layout` templates, `edit_report` |
 | `pbi_bridge/quality.py` | Review checks for alt text, R/Python visuals, measure descriptions and number formats |
+| `pbi_bridge/check.py` | `--check`: projects from their files alone, for GitHub and other build servers |
 | `pbi_bridge/templates.py` | Starter code for custom visuals (follows the smooth-animation rules) |
 | `pbi_bridge/doctor.py` | Setup checks |
 | `pbi_bridge/errors.py` | Turns errors into `[CODE] message` + next step |
@@ -128,6 +150,11 @@ Windows SmartScreen or antivirus may warn about the unsigned exe on first start;
   - Visuals without alt text, which screen readers cannot describe, or with more than Power BI's 250 characters.
   - Measures without a description, and number measures without a number format.
 - **Set alt text:** `format_visual(alt_text='...')`.
+- **Check reports on GitHub:** `PowerBI-Bridge.exe --check <folder>` checks Power BI projects from their files, without
+  Power BI Desktop. See [Check reports automatically](#check-reports-automatically).
+- Fixed: the review said a field was "not in model" when its name has letters like ö or é, and did not notice a table
+  that was deleted or renamed. It now also looks at filters and formatting.
+- Fixed: the format check stopped with an error on a damaged `pages.json` or `page.json` instead of naming the file.
 - Fixed: a save right after several model changes could leave the last measures out of the files and still be reported
   as confirmed. Every save now compares the measures in the files with the open model, saves again if some are missing,
   and says so if that did not help.

@@ -1373,12 +1373,11 @@ def document_model(path: Optional[str] = None) -> dict:
 # ================================================================ 7. audits, mobile, diff, git
 
 def _used_fields(p: rpt.ReportProject) -> set[tuple[str, str]]:
+    from .quality import field_refs
     used = set()
     for pid in _page_ids(p, None):
         for vf in _visual_files(p, pid):
-            txt = vf.read_text(encoding="utf-8-sig")
-            for ent, prop in re.findall(r'"Entity":\s*"([^"]+)"\s*}\s*}\s*,\s*"Property":\s*"([^"]+)"', txt):
-                used.add((ent, prop))
+            used |= {(t, n) for t, n in field_refs(read_json(vf)) if n}
     return used
 
 
@@ -1402,6 +1401,7 @@ def review_report(page: Optional[str] = None) -> dict:
         from .design import design_findings
         findings += design_findings(p, pid)
         findings += quality.visual_findings(p, pid, r_packages)
+        findings += quality.field_findings(p, pid, model_fields)
         for vf in files:
             d = read_json(vf)
             v = d.get("visual", {})
@@ -1409,12 +1409,6 @@ def review_report(page: Optional[str] = None) -> dict:
             if vt and vt not in ("textbox", "shape", "image", "slicer", "actionButton", "basicShape", "card", "cardVisual") \
                     and not rpt._visual_title(d) and not d.get("parentGroupName"):
                 findings.append({"page": disp, "severity": "info", "issue": "no title", "visual": d.get("name"), "type": vt})
-            if model_fields:
-                txt = json.dumps(v.get("query", {}))
-                for ent, prop in re.findall(r'"Entity": "([^"]+)"\}\}, "Property": "([^"]+)"', txt):
-                    if ent in model_fields and prop not in model_fields[ent]:
-                        findings.append({"page": disp, "severity": "error", "issue": f"field {ent}[{prop}] not in model",
-                                         "visual": rpt._visual_title(d) or d.get("name")})
     st = _saved_state(p, page)
     for pg in st["pages"]:
         for s in pg["slicers"]:
@@ -1422,10 +1416,14 @@ def review_report(page: Optional[str] = None) -> dict:
                 findings.append({"page": pg["page"], "severity": "warn", "issue": "slicer has a saved selection",
                                  "visual": s["title"], "detail": s["selection"]})
     if model_fields and not page:
+        findings += quality.field_findings(p, None, model_fields)
         used = _used_fields(p)
         unused = [f"{t}[{n}]" for t, cols in model_fields.items() for n, i in cols.items()
                   if i["kind"] == "measure" and (t, n) not in used]
-        if unused and S.conn:
+        if unused and not S.conn:   # a measure that another one uses is not unused
+            all_dax = " ".join(m["expression"] for m in quality.file_measures(p.model_dir))
+            unused = [u for u in unused if f"[{u.split('[', 1)[1]}" not in all_dax]
+        elif unused:
             try:
                 info = tom.describe(S.conn, include_expressions=True)
                 all_dax = " ".join(str(m.get("expression", "")) for t in info["tables"] for m in t.get("measures", []))

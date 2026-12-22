@@ -73,6 +73,10 @@ def smoke_test(exe: Path) -> None:
     r = subprocess.run([str(exe), "--selftest"], capture_output=True, text=True, timeout=300)
     if "Live model engine (TOM/ADOMD.NET): OK" not in r.stdout:
         sys.exit(f"smoke test failed: --selftest gave {r.stdout[-1500:]!r} {r.stderr[-1500:]!r}")
+    r2 = subprocess.run([str(exe), "--check", "Sample.pbip"], cwd=ROOT / "tests" / "sample", capture_output=True,
+                        text=True, encoding="utf-8", timeout=300)
+    if r2.returncode or "PASSED" not in r2.stdout or "not read with Microsoft" in r2.stdout:
+        sys.exit(f"smoke test failed: --check gave {r2.returncode} {r2.stdout[-1500:]!r} {r2.stderr[-1500:]!r}")
     print("smoke test passed:", r.stdout.strip().splitlines()[0])
 
 

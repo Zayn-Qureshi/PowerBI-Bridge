@@ -6,6 +6,9 @@ Flags:
   --doctor     check this PC (Power BI Desktop, .NET, libraries, language, display, tools) and print fixes
   --compat-check  open a sample report (never yours) and check every part of the bridge works with the
                   installed Power BI Desktop; the result is recorded for doctor/status (about 3 minutes)
+  --check [path] [--fail-on error|warning] [--all] [--json]
+               check Power BI projects (.pbip file, or a folder to search) from their files, without Power BI
+               Desktop: for GitHub or another build server. Exit code 0 passed, 1 problems, 2 not checked
   --install [apps]    add PowerBI-Bridge to other AI apps (codex, antigravity, cursor, vscode, windsurf, gemini,
                       claude-code, claude-desktop); without a list: every app found on this PC
   --uninstall [apps]  remove it again
@@ -82,10 +85,16 @@ if __name__ == "__main__":
     # never keep the program folder as working folder: programs started from here (Power BI Desktop) inherit it
     # and the folder could then not be updated
     import os
+    started_in = Path.cwd()   # a relative path in --check starts here
     try:
         os.chdir(Path.home())
     except OSError:
         pass
+    if "--check" in sys.argv:   # first: the rest of the command line is its own
+        import logging
+        logging.disable(logging.WARNING)
+        from pbi_bridge.check import main as check
+        sys.exit(check(sys.argv[sys.argv.index("--check") + 1:], started_in))
     if "--version" in sys.argv or "-V" in sys.argv:
         from pbi_bridge import __version__
         print(f"PowerBI-Bridge {__version__}")

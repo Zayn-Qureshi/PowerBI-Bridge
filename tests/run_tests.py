@@ -1076,6 +1076,139 @@ def t_quality(tmp: Path, copy: Path):
     call("project", {"action": "set", "pbip_path": str(copy)})
 
 
+@test("check command: good projects pass, broken files fail, nothing to check is never a pass, nothing is changed")
+def t_check(tmp: Path):
+    import contextlib
+    import io
+    import os
+    import shutil
+    from pbi_bridge import check, report as rpt
+
+    sample, base, n = Path(__file__).parent / "sample", tmp / "check", [0]
+
+    def run(argv, cwd):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = check.main(argv, cwd)
+        return code, out.getvalue()
+
+    def trial(*changes, args=(), fabric=False):
+        """The sample with changes [(file pattern, old text, new text)], checked from another folder."""
+        n[0] += 1
+        d = base / str(n[0])
+        shutil.copytree(sample, d)
+        for pattern, old, new in changes:
+            files = [f for f in d.rglob(pattern) if f.is_file()]
+            texts = {f: f.read_text(encoding="utf-8-sig") for f in files}
+            hit = [f for f in files if old in texts[f]]
+            assert hit, (pattern, old)
+            for f in hit:
+                f.write_text(texts[f].replace(old, new), encoding="utf-8")
+        if fabric:
+            (d / "Sample.pbip").unlink()
+        before = {f: f.read_bytes() for f in d.rglob("*") if f.is_file()}
+        code, out = run([d.name, *args], base)
+        assert before == {f: f.read_bytes() for f in d.rglob("*") if f.is_file()}, "the check changed files"
+        return code, out
+
+    base.mkdir()
+    good = trial()
+    assert good[0] == 0 and "PASSED" in good[1] and "NOTE" not in good[1], good
+    assert trial(fabric=True)[0] == 0, "Fabric's Git layout has no .pbip"
+    code, out = trial(("*.tmdl", "Region", "Gr\u00f6\u00dfe"), ("*.json", "Region", "Gr\u00f6\u00dfe"))
+    assert code == 0, out
+    ext = '"Schema": "extension", "Entity": "Elsewhere"'
+    code, out = trial(("visual.json", '"Entity": "Sales"', ext))
+    assert code == 0, out
+    code, out = trial(("Sales.tmdl", "\t\tformatString: #,0\n", "\t\tformatString: #,0\n\t\tbrandNew: 1\n"))
+    assert code == 0 and "not fully checked" in out, out
+    assert trial(("Sales.tmdl", "\t\tformatString: #,0\n", "\t\tformatString: #,0\n\t\tbrandNew: 1\n"), args=["--fail-on", "warning"])[0] == 1
+
+    mark = "<<<<<<< HEAD\n"
+    for name, first in (("pages.json", "{"), ("page.json", "{"), ("report.json", "{"), ("Sample.pbip", "{"),
+                        ("definition.pbir", "{"), ("Sales.tmdl", "table Sales"), ("model.tmdl", "model Model")):
+        target = next(sample.rglob(name)).read_text(encoding="utf-8-sig")
+        assert target.startswith(first), (name, target[:20])
+        code, out = trial((name, target, mark + target + "\n=======\n>>>>>>> branch\n"))
+        assert code == 1 and "unfinished merge" in out, (name, code, out)
+    for change, says in (
+            (("page.json", "{", "{,"), "invalid JSON"),
+            (("definition.pbir", "../Sample.SemanticModel", "../Gone.SemanticModel"), "does not exist: ../Gone"),
+            (("visual.json", '"Property": "Region"', '"Property": "Nope"'), "field Sales[Nope] not in model"),
+            (("visual.json", '"Entity": "Sales"', '"Entity": "Gone"'), "table Gone not in model"),
+            (("Sales.tmdl", "dataType: string", "dataType: strin"), "Sales.tmdl:"),
+            (("Sales.tmdl", "\tmeasure 'Average Sale'", "\tmeasure 'TOTAL SALES' = 1\n\n\tmeasure 'Average Sale'"), "defined more than once"),
+            (("visual.json", '"position": {', '"nonsense": 1, "position": {'), "nonsense")):
+        code, out = trial(change)
+        assert code == 1 and says in out and "FAILED" in out, (change, code, out)
+
+    # a report on a published model: the model folder next to it is still checked, by itself
+    pbir = next(sample.rglob("definition.pbir")).read_text(encoding="utf-8-sig")
+    published = json.dumps({**json.loads(pbir), "datasetReference": {"byConnection": {"connectionString": "x"}}})
+    twice = ("Sales.tmdl", "\tmeasure 'Average Sale'", "\tmeasure 'Total sales' = 1\n\n\tmeasure 'Average Sale'")
+    code, out = trial(("definition.pbir", pbir, published))
+    assert code == 0 and "published model" in out and "A model without a report" in out, out
+    code, out = trial(("definition.pbir", pbir, published), twice)
+    assert code == 1 and "defined more than once" in out, out
+
+    # the older model format, one model.bim file
+    def bim_trial(old="", new=""):
+        n[0] += 1
+        d = base / str(n[0])
+        shutil.copytree(sample, d)
+        folder = d / "Sample.SemanticModel"
+        shutil.rmtree(folder / "definition")
+        columns = [{"name": c, "dataType": t, "sourceColumn": c} for c, t in
+                   (("Region", "string"), ("Product", "string"), ("Amount", "double"))]
+        measures = [{"name": m, "expression": "SUM(Sales[Amount])"} for m in ("Total Sales", "Average Sale")]
+        text = json.dumps({"compatibilityLevel": 1606, "model": {"tables": [{"name": "Sales", "columns": columns, "measures": measures,
+                          "partitions": [{"name": "p", "source": {"type": "m", "expression": "x"}}]}]}}, indent=1)
+        assert old in text, old
+        (folder / "model.bim").write_text(text.replace(old, new, 1) if old else text, encoding="utf-8")
+        return run([d.name], base)
+    if os.name == "nt":
+        code, out = bim_trial()
+        assert code == 0 and "NOTE" not in out, out
+        code, out = bim_trial('"tables": [', '"brandNew": 1, "tables": [')
+        assert code == 0 and "not fully checked" in out, out
+        for old, new, says in (('"tables": [', '"tables": [,', "model.bim"), ('"string"', '"strin"', "model.bim:"),
+                               ('"name": "Average Sale"', '"name": "TOTAL SALES"', "TOTAL SALES"), ('"Region"', '"Rgion"', "Sales[Region] not in model")):
+            code, out = bim_trial(old, new)
+            assert code == 1 and says.lower() in out.lower(), (new, code, out)
+
+    # nothing to check, or something that cannot be: never a pass
+    (base / "empty").mkdir()
+    assert run(["empty"], base)[0] == run(["missing"], base)[0] == 2
+    legacy = base / "legacy"
+    shutil.copytree(sample, legacy)
+    shutil.rmtree(legacy / "Sample.Report" / "definition")
+    (legacy / "Sample.Report" / "report.json").write_text("{}", encoding="utf-8")
+    code, out = run(["legacy"], base)
+    assert code == 2 and "PBIR-Legacy" in out and "PASSED" not in out, out
+    # no internet: passes, but says what was left out
+    keep, rpt._load_schema = rpt._load_schema, lambda *a, **k: (_ for _ in ()).throw(OSError("offline"))
+    validators = dict(rpt._VALIDATORS)
+    rpt._VALIDATORS.clear()
+    try:
+        code, out = trial()
+        assert code == 0 and "schema check skipped" in out, out
+    finally:
+        rpt._load_schema = keep
+        rpt._VALIDATORS.update(validators)
+    # GitHub: file, line, and no way for a name in a report to give GitHub a command
+    os.environ.update(GITHUB_ACTIONS="true", GITHUB_WORKSPACE=str(base))
+    try:
+        code, out = trial(("Sales.tmdl", "dataType: string", "dataType: strin"))
+        assert f"::error file={n[0]}/Sample.SemanticModel/definition/tables/Sales.tmdl,line=" in out, out
+        line = check.github_line({"severity": "error", "issue": "a\n::stop-commands::x 100%"}, base)
+        assert "\n" not in line and line == "::error::a ::stop-commands::x 100%25", line
+    finally:
+        del os.environ["GITHUB_ACTIONS"], os.environ["GITHUB_WORKSPACE"]
+    r = json.loads(run([str(sample), "--json"], base)[1])
+    assert r["exitCode"] == 0 and r["projects"][0]["name"] == "Sample"
+    return f"{n[0]} variants"
+
+
 @test("save: measures that did not reach the files are saved again, or reported")
 def t_save_complete(tmp: Path):
     from pbi_bridge import desktop, quality as q, report as rpt, server as s, tom
@@ -1351,6 +1484,7 @@ def main() -> int:
         t_schema_undo(tmp, copy)
         t_backup_ways(tmp)
         t_quality(tmp, copy)
+        t_check(tmp)
         t_save_complete(tmp)
         t_safe(tmp, copy)
         t_update(tmp)

@@ -35,6 +35,9 @@ jobs:
       - name: Self-test (model engine loads, all tools register)
         run: python run_server.py --selftest
 
+      - name: Check command on the sample project
+        run: python run_server.py --check tests/sample --all
+
       - name: Offline tests on the sample project
         env:
           PYTHONIOENCODING: utf-8

@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime
 import re
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from . import report as rpt
 from .report import read_json
@@ -97,6 +97,64 @@ def visual_findings(p: rpt.ReportProject, pid: str, r_packages: Optional[set[str
         out.append({"page": page, "severity": "info", "category": "accessibility",
                     "issue": f"alt text longer than {ALT_TEXT_MAX} characters (Power BI's limit)", "detail": long,
                     "fix": "Shorten it."})
+    return out
+
+
+# ---------------------------------------------------------------- fields
+
+def field_refs(node: Any) -> Iterator[tuple[str, Optional[str]]]:
+    """Every (table, field) that a part of a report file names; field is None where only the table is named.
+    Measures that live in the report itself (Schema 'extension') are left out: the model does not have them."""
+    if isinstance(node, dict):
+        ex = node.get("Expression")
+        src = ex.get("SourceRef") if isinstance(ex, dict) else None
+        if isinstance(src, dict) and isinstance(src.get("Entity"), str) and not src.get("Schema"):
+            prop = node.get("Property")
+            yield src["Entity"], prop if isinstance(prop, str) else None
+        for v in node.values():
+            yield from field_refs(v)
+    elif isinstance(node, list):
+        for v in node:
+            yield from field_refs(v)
+
+
+def field_findings(p: rpt.ReportProject, pid: Optional[str], model_fields: dict[str, dict]) -> list[dict]:
+    """Fields a page (None: the report's own filters) uses that the model does not have. Error for what a visual shows
+    or a filter uses; a warning for formatting, where Power BI may keep a rule nobody sees any more."""
+    if not model_fields:
+        return []
+    known = {t.casefold(): {n.casefold() for n in cols} for t, cols in model_fields.items()}
+    out = []
+
+    def look(file: Path, parts: list[tuple[str, Any, str]], **where: Any) -> None:
+        told = set()
+        for severity, node, what in parts:
+            for table, field in field_refs(node):
+                key = (table, field)
+                if key in told:
+                    continue
+                if table.casefold() not in known:
+                    issue = f"table {table} not in model"
+                elif field is not None and field.casefold() not in known[table.casefold()]:
+                    issue = f"field {table}[{field}] not in model"
+                else:
+                    continue
+                told.add(key)
+                out.append({**where, "severity": severity, "issue": issue + what, "file": str(file)})
+
+    if pid is None:
+        f = p.definition / "report.json"
+        look(f, [("error", read_json(f).get("filterConfig"), " (used by a filter on all pages)")])
+        return out
+    page = p._page_display(pid)
+    f = p.pages_dir / pid / "page.json"
+    look(f, [("error", read_json(f).get("filterConfig"), " (used by a page filter)")], page=page)
+    for f in sorted((p.pages_dir / pid / "visuals").glob("*/visual.json")):
+        d = read_json(f)
+        v = d.get("visual") or {}
+        rest = {k: x for k, x in v.items() if k != "query"}
+        look(f, [("error", v.get("query"), ""), ("error", d.get("filterConfig"), " (used by a filter)"),
+                 ("warn", rest, " (used by formatting)")], page=page, visual=_label(d))
     return out
 
 
