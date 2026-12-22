@@ -142,6 +142,12 @@ and changes nothing, so it can run on GitHub for every pull request. Copy
 | `pbi_bridge/report.py` | PBIR report files: pages, visuals, filters, backups, validation |
 | `pbi_bridge/desktop.py` | Desktop window: find/open/save/close, popups, canvas location, Desktop Bridge (reload, snapshots), window capture (PrintWindow), clicks |
 
+## New in 1.6.1
+
+- Fixed: `edit_report` saved an undo point for every step, so one long change could push older undo points, or its own
+  starting point, out of the 40 that are kept. A change now takes one undo point, however many steps it has.
+- Fixed: the arrow of a drillthrough page's back button shrank to a dot in reports whose theme adds padding.
+
 ## New in 1.6.0
 
 - **Tooltip pages:** `page(action='tooltip', page='Region tooltip')` makes a small page that pops up when a chart is

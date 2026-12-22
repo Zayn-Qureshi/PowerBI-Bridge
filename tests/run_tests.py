@@ -1120,6 +1120,33 @@ def t_pages(tmp: Path, copy: Path):
 
     extra_findings = [f for f in others() if f not in found_before]
     assert not [f for f in extra_findings if f[0] == "Details"], extra_findings   # an empty page with its button
+    # a batch is one undo point, however long; a step that fails half-way is undone without one
+    had, files_now = p.list_backups(), files()
+    move = lambda i: {"tool": "visual", "action": "move", "args": {"page": "Tip", "visual": card["name"], "x": i % 9, "y": 10}}   # noqa: E731
+    r = call_json("edit_report", {"steps": [move(i) for i in range(45)]})
+    now = p.list_backups()
+    assert r["ok"] and len(set(now) - set(had)) == 1 and not (p.backup_root / "_steps").exists(), (len(now), len(had))
+    assert "backup" not in str(r["steps"]) and r["undo"].count(next(iter(set(now) - set(had)))) == 1
+    p.restore_report_definition(next(iter(set(now) - set(had))))
+    assert files() == files_now, "the undo point of a long batch is the state before its first step"
+    real = p.format_visual
+
+    def breaks(*a, **k):
+        real(*a, **k)
+        raise ValueError("half-way")
+    p.format_visual = breaks
+    try:
+        r = call_json("edit_report", {"stop_on_error": False, "steps": [
+            move(3), {"tool": "format_visual", "args": {"page": "Tip", "visual": card["name"], "title": "HALF"}}, move(5)]})
+    finally:
+        del p.format_visual
+    assert [x["ok"] for x in r["steps"]] == [True, False, True], r
+    v = p.get_visual_json("Tip", card["name"])
+    assert v["position"]["x"] == 5 and "HALF" not in json.dumps(v)
+    p.restore_report_definition(r["undo"].split("'")[-2])
+    pad = rj(back)["visual"]["visualContainerObjects"]["padding"][0]["properties"]
+    assert set(pad) == {"top", "bottom", "left", "right"} and all(x == lit(0.0) for x in pad.values())
+
     # once more on the same page: no second binding, filter or button
     r = call_json("page", {"action": "drillthrough", "page": "Details", "fields": ["Sales[Region]", "Sales[Product]"]})
     det = page("Details")

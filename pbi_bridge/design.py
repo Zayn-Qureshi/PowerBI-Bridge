@@ -463,23 +463,24 @@ def edit_report(steps: list[dict], reopen: bool = True, screenshot_page: Optiona
         S.batch = True
         try:
             for i, (name, fn, args) in enumerate(plan, 1):
-                before = p.last_backup
+                p.step_copies = []
                 try:
                     r = fn(**args)
+                    if isinstance(r, dict):
+                        r.pop("backup", None)   # a step has no undo point of its own, only the whole batch has
                     results.append({"step": i, "tool": name, "ok": True,
                                     "result": r if isinstance(r, (dict, list, str, int, float, bool, type(None))) else str(r)})
                 except Exception as e:
                     # a step that fails half-way is undone on its own: the steps before it stay
-                    step_backup = p.last_backup if p.last_backup != before else None
-                    if step_backup:
-                        p.restore_report_definition(step_backup)
-                        p.drop_backup(step_backup)
+                    if p.step_copies:
+                        p.restore_report_definition(p.step_copies[0])
                     results.append({"step": i, "tool": name, "ok": False, "error": explain(e),
                                     "note": "this step changed nothing"})
                     if stop_on_error or all_or_nothing:
                         break
         finally:
             S.batch = False
+            p.end_steps()
         failed = not all(r["ok"] for r in results)
         if all_or_nothing and failed:
             p.restore_report_definition(first_backup)

@@ -94,6 +94,9 @@ class ReportError(Exception):
     pass
 
 
+STEP_DIR = "_steps"   # in the backup folder: temporary copies while a batch runs
+
+
 def new_id() -> str:
     """20-char hex id, the same shape Desktop uses for page/visual names."""
     return secrets.token_hex(10)
@@ -310,6 +313,7 @@ class ReportProject:
         self.model_dir = self._find_model_dir()
         self._schemas = None
         self.last_backup: Optional[str] = None   # the backup taken for the edit in progress
+        self.step_copies: Optional[list[str]] = None   # inside a batch: the current step's temporary copies
 
     def _find_model_dir(self) -> Optional[Path]:
         pbir = self.report_dir / "definition.pbir"
@@ -519,8 +523,17 @@ class ReportProject:
 
     def backup(self, label: str, model: bool = False) -> str:
         """Copy the report definition and its resource files (and with model=True the model definition too) and add
-        it to the timeline."""
+        it to the timeline. Inside a batch the copy only serves to undo a step that fails: the batch has one undo
+        point of its own, and a long one must not push older points (or its own start) out of the history."""
         self.backup_root.mkdir(exist_ok=True)
+        if self.step_copies is not None:
+            bid = f"{STEP_DIR}/{len(self.step_copies)}"
+            shutil.rmtree(self.backup_root / bid, ignore_errors=True)
+            shutil.copytree(self.definition, self.backup_root / bid / "definition")
+            self._save_resources(self.backup_root / bid)
+            self.step_copies.append(bid)
+            self.last_backup = bid
+            return bid
         bid = time.strftime("%Y%m%d-%H%M%S") + "_" + re.sub(r"[^A-Za-z0-9_-]+", "-", label)[:40]
         dest = self.backup_root / bid
         n = 1
@@ -594,6 +607,11 @@ class ReportProject:
                 _NO_FETCH_UNTIL = time.time() + 600
             return [], f"{type(e).__name__}: {str(e)[:120]}"
         return problems[:10], None
+
+    def end_steps(self) -> None:
+        """The batch is over: its temporary copies go."""
+        self.step_copies = None
+        shutil.rmtree(self.backup_root / STEP_DIR, ignore_errors=True)
 
     def drop_backup(self, backup_id: str) -> None:
         """Forget a backup taken for an edit that then failed (and was undone): it is not an undo point."""
@@ -972,12 +990,13 @@ class ReportProject:
         write_json(self.pages_dir / pid / "visuals" / vid / "visual.json", {
             "$schema": self.schemas()["visual"], "name": vid,
             "position": {"x": x, "y": y, "z": z, "height": h, "width": w, "tabOrder": z},
-            # without an icon of its own Desktop draws an empty box
+            # without an icon of its own Desktop draws an empty box; a theme's padding would shrink the icon to a dot
             "visual": {"visualType": "actionButton", "objects": {
                 "icon": [{"properties": {"shapeType": lit("back")}, "selector": {"id": "default"}}],
                 "outline": [{"properties": {"show": lit(False)}}]}, "visualContainerObjects": {
                 "visualLink": [{"properties": {"show": lit(True), "type": lit("Back")}}],
-                "background": [{"properties": {"show": lit(False)}}],
+                **{k: [{"properties": {"show": lit(False)}}] for k in ("background", "border", "dropShadow", "title")},
+                "padding": [{"properties": {k: lit(0.0) for k in ("top", "bottom", "left", "right")}}],
                 "general": [{"properties": {"altText": lit("Back to the previous page")}}]}}})
         return vid
 
