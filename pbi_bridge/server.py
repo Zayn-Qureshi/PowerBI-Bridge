@@ -851,7 +851,7 @@ def save_report(report: Optional[str] = None) -> dict:
     """Save the open report in Power BI Desktop and confirm the files were written."""
     r = desktop.save(report, project_dir=str(S.project.pbip.parent) if S.project else None)
     return {"saved": r["report"], "verified": r.get("verified"), "method": r.get("method"),
-            **({"note": r["note"]} if r.get("note") else {})}
+            **{k: r[k] for k in ("note", "notSaved") if r.get(k)}}
 
 
 # refresh errors that Desktop's own window can solve (sign-in, privacy levels); anything else is reported as it is
@@ -1125,8 +1125,11 @@ def format_visual(page: str, visual: str, title: Optional[str] = None, show_titl
                   title_font_size: Optional[int] = None, title_color: Optional[str] = None,
                   background_color: Optional[str] = None, border_color: Optional[str] = None,
                   data_color: Optional[str] = None, data_labels: Optional[bool] = None,
-                  legend: Optional[str] = None) -> dict:
-    """Format a visual. Colours are hex ('#1F77B4'). legend: 'Top' | 'Bottom' | 'Left' | 'Right' | 'TopCenter' | 'off'."""
+                  legend: Optional[str] = None, alt_text: Optional[str] = None) -> dict:
+    """Format a visual. Colours are hex ('#1F77B4'). legend: 'Top' | 'Bottom' | 'Left' | 'Right' | 'TopCenter' | 'off'.
+    alt_text: what the visual shows, for screen readers (at most 250 characters, '' removes it)."""
+    if alt_text is not None and len(alt_text.strip()) > 250:
+        raise ValueError(f"INVALID_ARGUMENT: alt_text has {len(alt_text.strip())} characters; Power BI allows 250.")
     for what, c in (("title_color", title_color), ("background_color", background_color),
                     ("border_color", border_color), ("data_color", data_color)):
         if c:
@@ -1135,7 +1138,7 @@ def format_visual(page: str, visual: str, title: Optional[str] = None, show_titl
     p = _editable()
     b = p.backup("format-visual")
     res = p.format_visual(page, visual, title, show_title, title_font_size, background_color, border_color,
-                          data_color, data_labels, legend, title_color)
+                          data_color, data_labels, legend, title_color, alt_text)
     return _after_edit(p, b, {"formatting": res})
 
 
@@ -1463,6 +1466,40 @@ def _desktop_dirty(port: int) -> Optional[bool]:
 
 
 tom.DESKTOP_DIRTY = _desktop_dirty if desktop.IS_WIN else None
+
+_SAME_ENOUGH: set = set()   # (port, measure, DAX) whose file text differs even after a second save: only written differently
+
+
+def _measures_not_in_files(inst: dict, pbip: str) -> Optional[list[str]]:
+    """Measures of the open model that its saved files lack, still have after a delete, or hold with older DAX."""
+    from . import quality
+    try:
+        folder = rpt.ReportProject(pbip).model_dir
+        if not folder or not folder.is_dir():
+            return None
+        dax = lambda m: re.sub(r"\s+", "", m["expression"])   # noqa: E731
+        live = {f"{m['table']}[{m['name']}]": dax(m) for m in tom.measure_info(_conn_for(inst))}
+        saved = {f"{m['table']}[{m['name']}]": dax(m) for m in quality.file_measures(folder)}
+    except Exception as e:
+        log.warning("could not compare the saved files with the model: %s", e)
+        return None
+    # a property that follows the DAX in the file may have been read along with it: only the start has to match
+    old = [k for k, v in live.items() if k in saved and not saved[k].startswith(v) and (inst["port"], k, v) not in _SAME_ENOUGH]
+    if inst.get("savedTwice"):   # reported this once, then taken as only written differently
+        _SAME_ENOUGH.update((inst["port"], k, live[k]) for k in old)
+    return sorted(set(live) ^ set(saved)) + old
+
+
+def _touch_model(inst: dict) -> None:
+    try:
+        with _conn_for(inst).model() as (_db, model):
+            tom.mark_unsaved(model, inst["port"])
+    except Exception as e:
+        log.warning("could not mark the model as changed: %s", e)
+
+
+if desktop.IS_WIN:
+    desktop.NOT_IN_FILES, desktop.TOUCH_MODEL = _measures_not_in_files, _touch_model
 
 from . import lane as _lane
 _lane.prepare()   # before any tool call: COM threading mode for the worker threads

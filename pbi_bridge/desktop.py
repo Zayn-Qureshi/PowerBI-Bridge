@@ -640,7 +640,46 @@ def _title_save_button(hwnd: int):
     return None
 
 
+# Set by server.py. NOT_IN_FILES(instance, .pbip path) -> measures that differ between the open model and its saved
+# files (None: cannot tell). TOUCH_MODEL(instance): make Desktop see unsaved changes.
+NOT_IN_FILES = None
+TOUCH_MODEL = None
+
+
 def save(report: Optional[str] = None, project_dir: Optional[str] = None, timeout: float = 30.0) -> dict:
+    """Save in Desktop, and check that the model's latest measures reached the files. Desktop takes in model changes
+    with a delay, so a save right after several of them can miss the last ones: then it is saved once more. What is
+    still missing comes back as notSaved (verified is False)."""
+    r = _save_once(report, project_dir, timeout)
+    missing = _not_in_files(r)
+    if not missing:
+        return r
+    if TOUCH_MODEL is not None:
+        TOUCH_MODEL(r)
+    r = {**_save_once(str(r["port"]), project_dir, timeout), "savedTwice": True}
+    missing = _not_in_files(r)
+    if missing:
+        r.update(verified=False, notSaved=missing[:20], note="Desktop saved, but its files do not have the latest "
+                 f"version of {len(missing)} measure(s) yet (see notSaved). Save again before closing the report.")
+    return r
+
+
+def _not_in_files(inst: dict, wait: float = 4.0) -> list[str]:
+    """Measures the files lack, after giving Desktop a moment to finish writing them."""
+    if NOT_IN_FILES is None or not inst.get("port"):
+        return []
+    path = (app_state(inst["pid"]) or {}).get("currentFilePath")
+    if not path or not str(path).lower().endswith(".pbip"):
+        return []
+    end = time.time() + wait
+    while True:
+        missing = NOT_IN_FILES(inst, str(path))
+        if not missing or time.time() > end:
+            return missing or []
+        time.sleep(1)
+
+
+def _save_once(report: Optional[str], project_dir: Optional[str], timeout: float) -> dict:
     """Save in Desktop and confirm it: the project files must get newer on disk. Presses the title-bar Save button
     (no keyboard, no focus); falls back to Ctrl+S with focus. Raises SAVE_FAILED when nothing was written and
     Desktop still reports unsaved changes."""
@@ -882,6 +921,8 @@ def close_report(report: Optional[str] = None, save_first: bool = True, timeout:
     saved = None
     if save_first:
         saved = save(inst["report"])
+        if saved.get("notSaved") and not force:
+            raise DesktopError(f"SAVE_FAILED: {inst['report']} was not closed: {saved['note']} {saved['notSaved']}")
     elif not force:
         st = app_state(inst["pid"])
         if st and st.get("hasUnsavedChanges"):

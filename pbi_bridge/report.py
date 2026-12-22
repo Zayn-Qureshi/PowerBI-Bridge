@@ -919,6 +919,7 @@ class ReportProject:
         visual_type = self.check_visual_type(visual_type)
         vid = new_id()
         qs, warnings = self.build_query_state(visual_type, fields or {}, resolver)
+        warnings += self._retired(visual_type)
         if x is None or y is None:
             x, y, width, height, note = self.place(pid, width, height, x, y)
             if note:
@@ -1023,12 +1024,19 @@ class ReportProject:
         vp = self._visual_path(self.resolve_page(page), visual)
         shutil.rmtree(vp.parent)
 
+    @staticmethod
+    def _retired(visual_type: str) -> list[str]:
+        if visual_type not in ("scriptVisual", "pythonVisual"):
+            return []
+        from .quality import SCRIPT_NOTE
+        return [SCRIPT_NOTE + " Use a built-in or custom visual instead."]
+
     def change_visual_type(self, page: str, visual: str, visual_type: str) -> list[str]:
         visual_type = self.check_visual_type(visual_type)
         vp = self._visual_path(self.resolve_page(page), visual)
         d = read_json(vp)
         d["visual"]["visualType"] = visual_type
-        warnings = []
+        warnings = self._retired(visual_type)
         known = VISUAL_ROLES.get(visual_type)
         if known is not None:
             for role in d["visual"].get("query", {}).get("queryState", {}):
@@ -1042,7 +1050,7 @@ class ReportProject:
                       title_font_size: Optional[int] = None, background: Optional[str] = None,
                       border: Optional[str] = None, data_color: Optional[str] = None,
                       data_labels: Optional[bool] = None, legend: Optional[str] = None,
-                      font_color: Optional[str] = None) -> dict:
+                      font_color: Optional[str] = None, alt_text: Optional[str] = None) -> dict:
         font_color = hex_color(font_color, "font_color") if font_color else font_color
         background = hex_color(background, "background") if background else background
         border = hex_color(border, "border") if border else border
@@ -1090,6 +1098,16 @@ class ReportProject:
             else:
                 lg["show"] = lit(True)
                 lg["position"] = lit(legend)
+        if alt_text is not None:
+            general = props(vco, "general")
+            if alt_text.strip():
+                general["altText"] = lit(alt_text.strip())
+            else:
+                general.pop("altText", None)
+                if not general:
+                    vco["general"] = [e for e in vco["general"] if e.get("properties") or "selector" in e]
+                    if not vco["general"]:
+                        del vco["general"]
         if not obj:
             v.pop("objects", None)
         if not vco:

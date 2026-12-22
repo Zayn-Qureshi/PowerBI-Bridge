@@ -14,7 +14,7 @@ RULES: list[tuple[str, str, str]] = [
                       r"timeout expired|query timed out)",
      "The query ran longer than the engine allows (tom.QUERY_TIMEOUT seconds). Make it smaller: fewer columns, a "
      "filter, TOPN, or profile the slow measure with dax(action='profile')."),
-    ("DESKTOP_UNRESPONSIVE", r"DESKTOP_UNRESPONSIVE",
+    ("DESKTOP_UNRESPONSIVE", r"DESKTOP_UNRESPONSIVE|-2146233083",   # Windows: UI Automation timed out
      "Look at Power BI Desktop: a dialog may be waiting (doctor(windows=True) lists them), or it is still busy. "
      "Then retry; status() says when the given-up call has ended."),
     ("DESKTOP_BUSY", r"DESKTOP_BUSY",

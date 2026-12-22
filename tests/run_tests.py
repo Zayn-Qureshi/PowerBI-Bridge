@@ -1001,6 +1001,122 @@ def t_backup_ways(tmp: Path):
         d._RV_CACHE.clear(), d._TAB_CACHE.clear()
 
 
+@test("review: alt text, R/Python visuals, measures without description or number format")
+def t_quality(tmp: Path, copy: Path):
+    import datetime
+    import shutil
+    from pbi_bridge import quality as q, server as s
+
+    root = tmp / "quality"
+    shutil.copytree(copy.parent, root, ignore=shutil.ignore_patterns(".bridge_backups", "schema", "quality", ".git"))
+    call("project", {"action": "set", "pbip_path": str(root / copy.name)})
+    p = s.S.project
+    call("page", {"action": "add", "display_name": "Q"})
+    pid = p.resolve_page("Q")
+
+    def put(name, vtype, alt=None, title=None, **more):
+        vco = {}
+        if alt is not None:
+            vco["general"] = [{"properties": {"altText": alt}}]
+        if title:
+            vco["title"] = [{"properties": {"text": rpt_lit(title)}}]
+        doc = {"$schema": p.schemas()["visual"], "name": name, "position": {"x": 0, "y": 0, "z": 0, "width": 100, "height": 100},
+               "visual": {"visualType": vtype, **({"visualContainerObjects": vco} if vco else {})}, **more}
+        f = p.pages_dir / pid / "visuals" / name / "visual.json"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps(doc), encoding="utf-8")
+    from pbi_bridge.report import lit as rpt_lit
+    fx = {"expr": {"Measure": {"Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Alt"}}}
+    for a in (("bare", "lineChart", None, "Bare"), ("empty", "barChart", rpt_lit(" "), "Empty"), ("ok", "card", rpt_lit("It's fine")),
+              ("fx", "card", fx), ("long", "card", rpt_lit("x" * 251), "Long"), ("deco", "shape"), ("logo", "image"),
+              ("photo", "image", None, "Photo"), ("py", "pythonVisual", rpt_lit("a"), "Py"), ("rv", "myR", rpt_lit("a"), "RV")):
+        put(*a)
+    put("hid", "lineChart", None, "Hidden", isHidden=True)
+    for name, mapping in (("myR", {"scriptResult": {}}), ("plain", {"categorical": {}})):
+        f = p.report_dir / "CustomVisuals" / name / "resources" / f"{name}.pbiviz.json"
+        f.parent.mkdir(parents=True)
+        f.write_text(json.dumps({"capabilities": {"dataViewMappings": [mapping]}}), encoding="utf-8")
+    assert q.r_custom_visuals(p) == {"myR"}
+    by = {f["issue"].split(" ", 1)[1][:14] if f["issue"][0].isdigit() else "long": f
+          for f in q.visual_findings(p, pid, today=datetime.date(2027, 4, 30))}
+    assert by["visual(s) with"]["detail"] == ["Bare", "Empty", "Photo"], by
+    assert by["long"]["detail"] == ["Long: 251 characters"], by
+    assert sorted(by["R or Python vi"]["detail"]) == ["Py: Python visual", "RV: custom visual that uses R"], by
+    assert by["R or Python vi"]["severity"] == "warn"
+    assert "error" in {f["severity"] for f in q.visual_findings(p, pid, today=datetime.date(2027, 5, 1))}
+
+    # the fix: set, quote, replace, remove; the rest of the visual stays
+    fmt = lambda **a: call_json("format_visual", {"action": "format", "page": "Q", "visual": "bare", **a})   # noqa: E731
+    was = p.get_visual_json("Q", "bare")
+    assert fmt(alt_text="Sales by month; the \"best\" is Q4's peak")["ok"]
+    assert q.alt_text(p.get_visual_json("Q", "bare")) == "Sales by month; the \"best\" is Q4's peak"
+    assert fmt(alt_text="")["ok"] and p.get_visual_json("Q", "bare") == was
+    assert "[INVALID_ARGUMENT]" in fails("format_visual", {"action": "format", "page": "Q", "visual": "bare", "alt_text": "x" * 251})
+    r = call_json("visual", {"action": "add", "page": "Q", "visual_type": "pythonVisual", "fields": {}})
+    assert "May 2027" in str(r["warnings"]), r
+
+    # measures, from the model files
+    tmdl = ("table 'My Sales'\n\n\t/// Net sales\n\t/// in euro\n\tmeasure 'It''s Net' = SUM(S[A])\n\t\tformatString: #,0\n\n"
+            "\tmeasure Raw = SUM(S[A]) // says \"hi\"\n\t\tlineageTag: 1\n\n\tmeasure Label =\n\t\t\tVAR x = 1\n\t\t\tRETURN \"a\" & x\n"
+            "\t\tdisplayFolder: F\n\n\tmeasure Fenced = ```\n\t\t\tmeasure Fake = 1\n\t\tformatString: no\n\t\t\t```\n\t\tisHidden\n\n"
+            "\tmeasure Dyn = 1\n\t\tformatStringDefinition =\n\t\t\t\tIF(TRUE(), \"0\")\n\n\t/// a column\n\tcolumn C\n\t\tformatString: 0\n\n"
+            "\tmeasure After = COUNTROWS(S)\n")
+    ms = {m["name"]: m for m in q._tmdl_measures(tmdl)}
+    assert list(ms) == ["It's Net", "Raw", "Label", "Fenced", "Dyn", "After"], list(ms)
+    assert ms["It's Net"]["description"] == "Net sales\nin euro" and ms["It's Net"]["table"] == "My Sales"
+    assert [n for n, m in ms.items() if m["format"]] == ["It's Net", "Dyn"] and ms["Fenced"]["hidden"]
+    assert not ms["After"]["description"], "a column's description went to the next measure"
+    found = q.measure_findings(list(ms.values()), "model files")
+    assert found[0]["issue"].startswith("4 of 5 ") and found[1]["detail"] == ["My Sales[Raw]", "My Sales[After]"], found
+    for m in ms.values():
+        m["dataType"] = "String" if m["name"] == "Raw" else "Double"   # the open model knows the type
+    assert q.measure_findings(list(ms.values()), "open model")[1]["detail"] == ["My Sales[Label]", "My Sales[After]"]
+    issues = str(call_json("check_report", {"action": "review"}))
+    assert "without alt text" in issues and "no description" in issues and "'source': 'model files'" in issues
+    call("project", {"action": "set", "pbip_path": str(copy)})
+
+
+@test("save: measures that did not reach the files are saved again, or reported")
+def t_save_complete(tmp: Path):
+    from pbi_bridge import desktop, quality as q, report as rpt, server as s, tom
+
+    pbip = Path(__file__).parent / "sample" / "Sample.pbip"
+    real = q.file_measures(rpt.ReportProject(pbip).model_dir)
+    keep = (desktop._save_once, desktop.app_state, desktop.NOT_IN_FILES, desktop.TOUCH_MODEL, tom.measure_info, s._conn_for)
+    saves, touched, answers = [], [], []
+    try:
+        s._conn_for = lambda inst: None
+        inst = {"port": 1, "pid": 2, "report": "Sample"}
+
+        def differs(live, **more):
+            tom.measure_info = lambda conn: live
+            return s._measures_not_in_files({**inst, **more}, str(pbip))
+        changed = [{**real[0], "expression": "1"}, *real[1:]]
+        gone = f"{real[0]['table']}[{real[0]['name']}]"
+        assert differs(real) == [] and differs([*real, {**real[0], "name": "New"}]) == ["Sales[New]"]
+        assert differs(real[1:]) == [gone] and differs(changed) == [gone]
+        assert differs(changed, savedTwice=True) == [gone] and differs(changed) == [], "reported once, then accepted"
+
+        desktop._save_once = lambda *a: saves.append(a) or {**inst, "saved": True, "verified": True}
+        desktop.app_state = lambda pid, **k: {"currentFilePath": str(pbip)}
+        desktop.TOUCH_MODEL = lambda i: touched.append(i)
+        desktop.NOT_IN_FILES = lambda i, path: answers.pop(0) if len(answers) > 1 else answers[0]
+        wait, desktop._not_in_files.__defaults__ = desktop._not_in_files.__defaults__, (0.0,)
+        try:
+            answers[:] = [[]]
+            assert desktop.save("Sample")["verified"] and len(saves) == 1 and not touched
+            answers[:] = [["Sales[A]"], ["Sales[A]"], []]
+            r = desktop.save("Sample")
+            assert r["verified"] and "notSaved" not in r and len(saves) in (2, 3) and len(touched) <= 1, (r, saves)
+            answers[:] = [["Sales[A]"]]
+            r = desktop.save("Sample")
+            assert r["verified"] is False and r["notSaved"] == ["Sales[A]"] and "Save again" in r["note"], r
+        finally:
+            desktop._not_in_files.__defaults__ = wait
+    finally:
+        (desktop._save_once, desktop.app_state, desktop.NOT_IN_FILES, desktop.TOUCH_MODEL, tom.measure_info, s._conn_for) = keep
+
+
 @test("safe mode: looking works, every change is refused, a damaged settings file keeps it on")
 def t_safe(tmp: Path, copy: Path):
     from pbi_bridge import settings, tom, tools
@@ -1234,6 +1350,8 @@ def main() -> int:
         t_json_text(tmp)
         t_schema_undo(tmp, copy)
         t_backup_ways(tmp)
+        t_quality(tmp, copy)
+        t_save_complete(tmp)
         t_safe(tmp, copy)
         t_update(tmp)
         if "--live" in sys.argv:

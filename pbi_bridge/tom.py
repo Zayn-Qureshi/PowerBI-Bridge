@@ -428,6 +428,19 @@ def describe(conn: Connection, include_expressions: bool = True, table: Optional
         return out
 
 
+def measure_info(conn: Connection) -> list[dict]:
+    """Every measure with what the report review looks at. dataType is the engine's own (e.g. String, Int64)."""
+    out = []
+    with conn.model() as (_db, model):
+        for t in model.Tables:
+            for m in t.Measures:
+                out.append({"table": str(t.Name), "name": str(m.Name), "description": str(m.Description or ""),
+                            "format": bool(m.FormatString) or getattr(m, "FormatStringDefinition", None) is not None,
+                            "hidden": bool(m.IsHidden) or bool(t.IsHidden), "expression": str(m.Expression or ""),
+                            "dataType": str(m.DataType)})
+    return out
+
+
 def relationship_info(r: Any) -> dict:
     fc, tc = _get(r, "FromColumn"), _get(r, "ToColumn")
     return {

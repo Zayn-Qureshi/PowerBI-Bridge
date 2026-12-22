@@ -111,12 +111,27 @@ Windows SmartScreen or antivirus may warn about the unsigned exe on first start;
 | `pbi_bridge/register.py`, `panel.py`, `panel_ui.py` | Adding it to AI apps, install/uninstall, the control panel |
 | `pbi_bridge/perf.py` | `performance_audit`, animation measuring and the animation lint |
 | `pbi_bridge/design.py` | Design checks for `review_report`, `auto_layout` templates, `edit_report` |
+| `pbi_bridge/quality.py` | Review checks for alt text, R/Python visuals, measure descriptions and number formats |
 | `pbi_bridge/templates.py` | Starter code for custom visuals (follows the smooth-animation rules) |
 | `pbi_bridge/doctor.py` | Setup checks |
 | `pbi_bridge/errors.py` | Turns errors into `[CODE] message` + next step |
 | `pbi_bridge/tom.py` | Live model: connection, model edits, TMSL (`"database": "current"` allowed), refresh, cache clearing |
 | `pbi_bridge/report.py` | PBIR report files: pages, visuals, filters, backups, validation |
 | `pbi_bridge/desktop.py` | Desktop window: find/open/save/close, popups, canvas location, Desktop Bridge (reload, snapshots), window capture (PrintWindow), clicks |
+
+## New in 1.5.0
+
+- **More checks in `check_report` review**
+  - R and Python visuals, and custom visuals that draw with R. Microsoft
+    [retires them in May 2027](https://learn.microsoft.com/en-us/power-bi/connect-data/desktop-python-visuals): they
+    stop working in published reports, also in those published earlier. Adding one now gives a warning.
+  - Visuals without alt text, which screen readers cannot describe, or with more than Power BI's 250 characters.
+  - Measures without a description, and number measures without a number format.
+- **Set alt text:** `format_visual(alt_text='...')`.
+- Fixed: a save right after several model changes could leave the last measures out of the files and still be reported
+  as confirmed. Every save now compares the measures in the files with the open model, saves again if some are missing,
+  and says so if that did not help.
+- Fixed: a double-click on the safe mode button switched it on and straight off again.
 
 ## New in 1.4.0
 
@@ -247,7 +262,7 @@ A wrong or missing argument returns `[BAD_ARGUMENTS]` with what that action take
   stops moving is named. A minimized Desktop, or one without the bridge, is captured from its window instead.
   Also GIF recording, hover, click and slicer clicks.
 - `check_report` review: layout, text contrast (WCAG AA), font and colour consistency, grid alignment, saved slicer
-  selections. `auto_layout` templates on an 8 px grid; mobile layout.
+  selections, alt text, R/Python visuals, measure descriptions and number formats. `auto_layout` templates on an 8 px grid; mobile layout.
 
 **Speed and animations**
 - `performance_audit`: every visual's query time (cold and warm), model weight (biggest and highest-cardinality

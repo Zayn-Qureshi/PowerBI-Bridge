@@ -21,7 +21,7 @@ from . import desktop
 from . import report as rpt
 from . import tom
 from .report import lit, read_json, solid, write_json
-from .server import S, _after_edit, _conn, _editable, _project, _snapshot, log, mcp
+from .server import S, _after_edit, _conn, _conn_is, _editable, _project, _snapshot, log, mcp
 
 
 # ================================================================ helpers
@@ -1385,8 +1385,11 @@ def _used_fields(p: rpt.ReportProject) -> set[tuple[str, str]]:
 @mcp.tool()
 def review_report(page: Optional[str] = None) -> dict:
     """Audit the report: layout, design (contrast, fonts, colours, grid), saved slicer selections, untitled
-    visuals, crowded pages, broken field references, unused measures, image measures without ImageUrl."""
+    visuals, crowded pages, broken field references, unused measures, image measures without ImageUrl, missing alt
+    text, R/Python visuals (they retire in May 2027), measures without a description or number format."""
+    from . import quality
     p = _project()
+    r_packages = quality.r_custom_visuals(p)
     findings = []
     model_fields = rpt.read_model_fields(p.model_dir) if p.model_dir else {}
     for pid in _page_ids(p, page):
@@ -1398,6 +1401,7 @@ def review_report(page: Optional[str] = None) -> dict:
             findings.append({"page": disp, "severity": "warn" if it["issue"] in ("overlap", "off-page") else "info", **it})
         from .design import design_findings
         findings += design_findings(p, pid)
+        findings += quality.visual_findings(p, pid, r_packages)
         for vf in files:
             d = read_json(vf)
             v = d.get("visual", {})
@@ -1437,6 +1441,16 @@ def review_report(page: Optional[str] = None) -> dict:
                     findings.append({"severity": "warn", "issue": "image measure not categorised as ImageUrl", "detail": i})
         except Exception:
             pass
+    if not page:
+        measures, source = [], "model files"
+        if S.conn and _conn_is(p):
+            try:
+                measures, source = tom.measure_info(S.conn), "open model"
+            except Exception:
+                pass
+        if source == "model files" and p.model_dir:
+            measures = quality.file_measures(p.model_dir)
+        findings += quality.measure_findings(measures, source)
     sev = {"error": 0, "warn": 1, "info": 2}
     findings.sort(key=lambda f: sev.get(f["severity"], 3))
     return {"errors": sum(f["severity"] == "error" for f in findings), "warnings": sum(f["severity"] == "warn" for f in findings),
