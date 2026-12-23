@@ -1,2 +1,2 @@
 """PowerBI-Bridge: an MCP server that lets Claude control Power BI Desktop."""
-__version__ = "1.7.0"
+__version__ = "1.8.0"
