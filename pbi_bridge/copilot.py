@@ -127,6 +127,18 @@ def name_problem(name: str) -> Optional[str]:
     return f"unclear abbreviation {', '.join(odd)}" if odd else None
 
 
+def date_tables(model: dict) -> set[str]:
+    """The model's date tables: marked as one, named like one, or on the one side of a link from a date column (a
+    calculated table's own column types are not in the files). Power BI's hidden automatic ones do not count."""
+    types = {(t["name"], c["name"]): c["dataType"] for t in model["tables"] for c in t["columns"]}
+    out = {t["name"] for t in model["tables"] if t["dateTable"]
+           or re.fullmatch(r"(?i)(dim|d|tbl)?[\s_]*(dates?|calendar)[\s_]*(table|dim)?", t["name"].strip())}
+    for r in model["relationships"]:
+        if (r.get("cardinality") or "*:1") == "*:1" and types.get((r.get("fromTable"), r.get("fromColumn")), "").startswith("date"):
+            out.add(r["toTable"])
+    return {n for n in out if not str(n).startswith(AUTO)}
+
+
 def findings(model: dict) -> list[dict]:
     tables = [t for t in model["tables"] if not t["name"].startswith(AUTO)]
     shown = [t for t in tables if not t["hidden"]]
@@ -179,7 +191,7 @@ def findings(model: dict) -> list[dict]:
             "Link them if they belong together (relationship(action='suggest')). A table that only feeds a slicer is fine: "
             "say so in its description.")
     dates = [full(t, c) for t, c in cols if c["dataType"].startswith("date")]
-    if dates and not any(t["dateTable"] or t["name"].lower() in ("date", "dates", "calendar") for t in tables):
+    if dates and not date_tables(model):
         add("info", "date column(s) but no date table", dates, "table(action='date') makes one; mark it as date table and link it.")
     return out
 

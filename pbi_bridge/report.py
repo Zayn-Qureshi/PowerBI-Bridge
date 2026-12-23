@@ -279,17 +279,22 @@ def read_model_relationships(semantic_model_dir: Path) -> list[dict]:
         for line in f.read_text(encoding="utf-8-sig").splitlines():
             s = line.strip()
             if s.startswith("relationship "):
-                out.append({"name": _tmdl_name(s[13:]), "active": True})
+                out.append({"name": _tmdl_name(s[13:]), "active": True, "cardinality": "*:1"})
             elif out and (m := re.match(r"(from|to)Column:\s*('(?:[^']|'')*'|[^.]+)\.(.+)$", s)):
                 out[-1][f"{m[1]}Table"], out[-1][f"{m[1]}Column"] = _tmdl_name(m[2]), _tmdl_name(m[3])
             elif out and s.replace(" ", "") == "isActive:false":
                 out[-1]["active"] = False
             elif out and s.startswith("crossFilteringBehavior:"):
                 out[-1]["crossFilter"] = s.split(":", 1)[1].strip()
+            elif out and (m := re.match(r"(from|to)Cardinality:\s*(one|many)$", s)):
+                ends = out[-1]["cardinality"].split(":")
+                ends[m[1] == "to"] = "1" if m[2] == "one" else "*"
+                out[-1]["cardinality"] = ":".join(ends)
     elif (semantic_model_dir / "model.bim").is_file():
         for r in read_json(semantic_model_dir / "model.bim").get("model", {}).get("relationships", []):
             out.append({k: r.get(k) for k in ("name", "fromTable", "fromColumn", "toTable", "toColumn")}
-                       | {"active": r.get("isActive", True)}
+                       | {"active": r.get("isActive", True), "cardinality":
+                          ("1" if r.get("fromCardinality") == "one" else "*") + ":" + ("*" if r.get("toCardinality") == "many" else "1")}
                        | ({"crossFilter": r["crossFilteringBehavior"]} if "crossFilteringBehavior" in r else {}))
     return out
 

@@ -1458,6 +1458,121 @@ def t_copilot(tmp: Path):
     assert before == {x: x.read_bytes() for x in root.rglob("*.tmdl")}
 
 
+@test("star schema check: good models pass, each fault is named once, a shared outer table is no fault; nothing changed")
+def t_star(tmp: Path):
+    import shutil
+    from pbi_bridge import copilot, desktop, server as s, star
+    from pbi_bridge.report import read_model_relationships
+
+    def table(name, cols, measures=(), hidden=False, date=False):
+        """cols: 'Name:type' (t text, d date, n number, k whole-number key); a leading - hides the column."""
+        kinds = {"t": ("string", "none"), "d": ("datetime", "none"), "n": ("double", "sum"), "k": ("int64", "none")}
+        out = [dict(zip(("dataType", "summarizeBy"), kinds[c.split(":")[1]]), name=c.split(":")[0].lstrip("-"), description="",
+                    hidden=c.startswith("-")) for c in cols.split()]
+        return {"name": name, "description": "", "hidden": hidden, "dateTable": date, "columns": out,
+                "measures": [{"name": m, "description": "", "hidden": False} for m in measures]}
+
+    def link(text, cardinality="*:1", **more):
+        a, b = text.split(">")
+        return {"fromTable": a.split(".")[0], "fromColumn": a.split(".")[1], "toTable": b.split(".")[0], "toColumn": b.split(".")[1],
+                "cardinality": cardinality, "crossFilter": "OneDirection", "active": True, **more}
+    go = lambda tables, links: star.analyse({"tables": tables, "relationships": links})   # noqa: E731
+    issues = lambda r: [f"{f['severity']}: {f['issue']} {f['detail']}" for f in r["findings"]]   # noqa: E731
+    sales = table("Sales", "OrderID:t OrderDate:d ProductID:k StoreID:k Amount:n Channel:t")
+    products = table("Products", "ProductID:k Product:t Category:t Brand:t Color:t")
+    stores, region = table("Stores", "StoreID:k Store:t Region:t"), table("Region", "Region:t")
+    targets, date = table("Targets", "Region:t Month:d Target:n"), table("Date", "Date:d Year:k", date=True)
+    base = [link("Sales.ProductID>Products.ProductID"), link("Sales.StoreID>Stores.StoreID"), link("Sales.OrderDate>Date.Date")]
+    # a clean star; a table for measures only and a hidden auto date table are no fault
+    auto = table("LocalDateTable_1", "Date:d", hidden=True)
+    r = go([sales, products, stores, date, table("Key Measures", "-x:t", ["Total"]), auto], [*base, link("Sales.OrderDate>LocalDateTable_1.Date")])
+    assert r["verdict"] == "a star schema" and not r["findings"] and len(r["links"]) == 3, r
+    assert r["tables"] == {"facts (what happened)": ["Sales"], "dimensions (who, what, where)": ["Products", "Stores"], "date": ["Date"],
+                           "only measures": ["Key Measures"]}, r["tables"]
+    # Stores links on to Region, which Targets needs too: right as it is. Used by Stores alone it is a snowflake
+    outer = link("Stores.Region>Region.Region")
+    r = go([sales, products, stores, region, targets, date], [*base, outer, link("Targets.Region>Region.Region"), link("Targets.Month>Date.Date")])
+    assert r["verdict"] == "a star schema" and not r["findings"], r
+    r = go([sales, products, stores, region, date], [*base, outer])
+    assert issues(r) == ["info: 1 describing table(s) that link on to another one (a snowflake) ['Stores[Region] -> Region[Region]']"], r
+    assert r["verdict"] == "a star schema, with small things that could be tidier", r
+    # an order header is a fact of its own, so its link to the lines joins two facts
+    orders = table("Orders", "OrderID:t Date:d CustomerID:k")
+    lines = table("Lines", "OrderID:t ProductID:k Amount:n")
+    r = go([orders, lines, products, date], [link("Lines.OrderID>Orders.OrderID"), link("Orders.Date>Date.Date"), link("Lines.ProductID>Products.ProductID")])
+    assert issues(r)[0].startswith("warn: 1 link(s) between two fact tables") and r["verdict"].startswith("partly"), r
+    # without a date table such a header cannot be told from a store with an opening date: no advice to merge, no clean verdict
+    customers = table("Customers", "CustomerID:k Name:t")
+    r = go([orders, lines, products, customers], [link("Lines.OrderID>Orders.OrderID"), link("Orders.CustomerID>Customers.CustomerID"),
+                                                  link("Lines.ProductID>Products.ProductID")])
+    text = " | ".join(issues(r))
+    assert "snowflake" not in text and "can be two things" in text and "['Orders[Date]']" in text and r["tables"]["unclear"] == ["Orders"], r
+    assert r["verdict"] == "mostly a star schema, but the part of Orders is not clear", r
+    opened = table("Stores", "StoreID:k Store:t Region:t Opened:d")
+    r = go([sales, products, opened, region], [base[0], base[1], outer])
+    assert "snowflake" not in str(r) and r["tables"]["facts (what happened)"] == ["Sales"] and r["tables"]["unclear"] == ["Stores"], r
+    r = go([sales, products, opened, region, targets, date], [*base, outer, link("Targets.Region>Region.Region"), link("Targets.Month>Date.Date")])
+    assert r["verdict"] == "a star schema" and not r["findings"], r   # Sales has the date, so Stores only describes
+    # a date table nobody marked, found by its name or by the date that links to it (its own types may be unknown)
+    for name in ("DateTable", "Dim Calendar", "Tage"):
+        days = table(name, "Date:t")
+        days["columns"][0]["dataType"] = ""
+        r = go([sales, products, stores, days], [base[0], base[1], link(f"Sales.OrderDate>{name}.Date")])
+        assert r["verdict"] == "a star schema" and not r["findings"] and r["tables"]["date"] == [name], r
+        assert "no date table" not in str(copilot.findings({"tables": [sales, days], "relationships": [link(f"Sales.OrderDate>{name}.Date")]})), name
+    assert "no date table" in str(copilot.findings({"tables": [sales, table("Update", "x:t")], "relationships": []}))
+    # many-to-many, two-way, one-to-one, inactive, no link to the date table, no link at all
+    r = go([sales, products, stores, targets, date, table("Extra", "ProductID:k Note:t"), table("Notes", "Text:t")], [
+        base[0], link("Sales.StoreID>Stores.StoreID", crossFilter="BothDirections"), link("Sales.OrderDate>Date.Date", active=False),
+        link("Targets.Region>Stores.Region", "*:*"), link("Extra.ProductID>Products.ProductID", "1:1", crossFilter="BothDirections")])
+    text = " | ".join(issues(r))
+    for want in ("warn: 1 many-to-many link(s)", "warn: 1 link(s) that filter in both directions", "info: 1 one-to-one link(s)", "info: 1 inactive link(s)",
+                 "warn: 1 date column(s) in fact tables that have no active link", "'Sales[OrderDate]'", "without any link", "['Notes']"):
+        assert want in text, (want, text)
+    # everything in one table: a warning when it is wide, not when it is small
+    wide = table("Data", "Date:d Product:t Category:t Brand:t Customer:t City:t OrderID:t Amount:n")
+    r = go([wide], [])
+    assert r["verdict"] == "one flat table, not a star schema" and "5 text column(s) in Data" in issues(r)[0] and "OrderID" not in issues(r)[0], r
+    r = go([table("Data", "Date:d Product:t Amount:n")], [])
+    assert r["verdict"].endswith("fine for a model this small") and not any(x.startswith("warn") for x in issues(r)), r
+    assert "warn: 1 date column(s)" in issues(go([table("Data", "Date:d Product:t Amount:n"), date], []))[0]
+    assert go([sales, products], [])["verdict"].startswith("no star schema yet") and go([], [])["verdict"] == "no data tables found"
+    # one-to-many written the other way round is the same link
+    assert go([sales, products], [link("Products.ProductID>Sales.ProductID", "1:*")])["tables"]["facts (what happened)"] == ["Sales"]
+    # rows without a match: named with examples; a link that cannot be asked is said, and stops nothing
+    asked = []
+
+    class Conn:
+        def query(self, dax, max_rows=1):
+            asked.append(dax)
+            if "'Stores'" in dax:
+                raise RuntimeError("no")
+            return {"rows": [["X9"], [None]] if "EXCEPT" in dax else [[1200 if "'Products'" in dax else None]]}
+    found, skipped = star.lost_rows(Conn(), star._links({"relationships": base}))
+    assert found == ["Sales[ProductID] -> Products[ProductID]: 1,200 rows, e.g. X9, (empty)"] and skipped == ["Sales[StoreID] -> Stores[StoreID]: no"], (found, skipped)
+    assert star.lost_rows(Conn(), star._links({"relationships": base}), -1)[1] and len(asked) == 4, asked
+    # the relationship types as the files have them
+    root = tmp / "star"
+    shutil.copytree(Path(__file__).parent / "sample", root)
+    model = next(root.glob("*.SemanticModel"))
+    (model / "definition" / "relationships.tmdl").write_text(
+        "relationship a\n\tfromColumn: Sales.Region\n\ttoColumn: 'My Regions'.Region\n\nrelationship b\n\tisActive: false\n\ttoCardinality: many\n"
+        "\tcrossFilteringBehavior: bothDirections\n\tfromColumn: Sales.x\n\ttoColumn: T.x\n\nrelationship c\n\tfromCardinality: one\n\tfromColumn: A.x\n\ttoColumn: B.x\n", encoding="utf-8")
+    rels = read_model_relationships(model)
+    assert [(x["cardinality"], x["active"]) for x in rels] == [("*:1", True), ("*:*", False), ("1:1", True)], rels
+    (model / "definition" / "relationships.tmdl").unlink()
+    call("project", {"action": "set", "pbip_path": str(root / "Sample.pbip")})
+    before = {x: x.read_bytes() for x in root.rglob("*.tmdl")}
+    conn, real = s.S.conn, desktop.list_instances
+    desktop.list_instances, s.S.conn = (lambda: []), None
+    try:
+        r = call_json("check_report", {"action": "star_schema"})
+    finally:
+        desktop.list_instances, s.S.conn = real, conn
+    assert r["source"] == "model files" and r["verdict"].startswith("one flat table") and "open the report" in r["notChecked"], r
+    assert before == {x: x.read_bytes() for x in root.rglob("*.tmdl")}
+
+
 @test("hover picture: the whole tooltip page, also the part outside the visual; other changes are left out")
 def t_hover_box():
     from PIL import Image, ImageDraw
@@ -1900,7 +2015,7 @@ def main() -> int:
                  lambda: t_edit_batch(copy), lambda: t_io(tmp, copy), lambda: t_new(tmp, copy), lambda: t_fixes(tmp, copy),
                  lambda: t_lane(tmp, copy), lambda: t_snapshot(tmp), lambda: t_refresh(tmp), lambda: t_json_text(tmp),
                  lambda: t_schema_undo(tmp, copy), lambda: t_backup_ways(tmp), lambda: t_quality(tmp, copy),
-                 lambda: t_pages(tmp, copy), lambda: t_hover_box(), lambda: t_ai_findings(tmp), lambda: t_slow(), lambda: t_copilot(tmp), lambda: t_check(tmp),
+                 lambda: t_pages(tmp, copy), lambda: t_hover_box(), lambda: t_ai_findings(tmp), lambda: t_slow(), lambda: t_copilot(tmp), lambda: t_star(tmp), lambda: t_check(tmp),
                  lambda: t_save_complete(tmp), lambda: t_safe(tmp, copy), lambda: t_update(tmp)]
         for t in tests[part - 1::parts]:
             t()

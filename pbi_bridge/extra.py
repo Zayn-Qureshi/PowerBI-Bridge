@@ -1077,6 +1077,7 @@ def suggest_relationships(min_overlap: float = 0.8) -> list[dict]:
     """Propose missing relationships between key columns (numbers, dates, id/key/code text) with the
     same name, one side unique. Pairs already joined through other tables can only be added inactive (marked).
     Nothing is created."""
+    from .star import keyish
     c = _conn()
     info = tom.describe(c, include_expressions=False)
     rels = info.get("relationships", [])
@@ -1104,10 +1105,6 @@ def suggest_relationships(min_overlap: float = 0.8) -> list[dict]:
                     todo.append(n)
         return None
 
-    def keyish(n: str) -> bool:
-        """Named like a key: ID, CustomerID, Customer_Key, Order No, ProductCode, SKU."""
-        return bool(re.search(r"(?:^|[\s_\-.])(?:id|key|code|no|num|number|sku|guid)$", n, re.I)
-                    or re.search(r"[a-z0-9](?:ID|Id|Key|Code|No|Num|Number|SKU|Sku|Guid)$", n))
     cols = []
     for t in info.get("tables", []):
         for col in t.get("columns", []):
@@ -1462,15 +1459,30 @@ def check_copilot() -> dict:
     descriptions, unclear or repeated names, visible key columns, dates stored as text, tables without relationships.
     Reads the open report's model, else the saved files."""
     from . import copilot
+    return copilot.check(*_model_source())
+
+
+@mcp.tool()
+def check_star_schema() -> dict:
+    """Is the model a star schema (fact tables linked to the tables that describe them)? Sorts the tables into facts and
+    dimensions and finds: links between facts, many-to-many and two-way links, snowflakes, descriptions repeated in fact
+    tables, facts without a date table, unlinked tables and (report open) rows whose key has no match. Nothing is
+    changed: ask the user before restructuring a model."""
+    from . import star
+    return star.check(*_model_source())
+
+
+def _model_source() -> tuple[Any, Optional[Path]]:
+    """(connection, None) when the project's report is open, else (None, its model folder)."""
     p = S.project
     if S.conn is None and any(i["port"] for i in desktop.list_instances()):
         _conn()
     if S.conn is not None and (p is None or _conn_is(p)):
-        return copilot.check(_conn(), None)
+        return _conn(), None
     p = _project()
     if not p.model_dir:
         raise RuntimeError("NOT_FOUND: this project has no semantic model of its own (it uses a published one).")
-    return copilot.check(None, p.model_dir)
+    return None, p.model_dir
 
 
 MOBILE_SCHEMA = "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/visualContainerMobileState/2.3.0/schema.json"

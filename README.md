@@ -134,6 +134,7 @@ and changes nothing, so it can run on GitHub for every pull request. Copy
 | `pbi_bridge/register.py`, `panel.py`, `panel_ui.py` | Adding it to AI apps, install/uninstall, the control panel |
 | `pbi_bridge/perf.py`, `slow.py` | `performance_audit`: timings, why a visual is slow, animation measuring and lint |
 | `pbi_bridge/copilot.py` | `check_report(action='copilot')`: names, descriptions and links an AI depends on |
+| `pbi_bridge/star.py` | `check_report(action='star_schema')`: facts, dimensions, and links that do not fit |
 | `pbi_bridge/design.py` | Design checks for `review_report`, `auto_layout` templates, `edit_report` |
 | `pbi_bridge/quality.py` | Review checks for alt text, R/Python visuals, measure descriptions and number formats |
 | `pbi_bridge/check.py` | `--check`: projects from their files alone, for GitHub and other build servers |
@@ -143,6 +144,16 @@ and changes nothing, so it can run on GitHub for every pull request. Copy
 | `pbi_bridge/tom.py` | Live model: connection, model edits, TMSL (`"database": "current"` allowed), refresh, cache clearing |
 | `pbi_bridge/report.py` | PBIR report files: pages, visuals, filters, backups, validation |
 | `pbi_bridge/desktop.py` | Desktop window: find/open/save/close, popups, canvas location, Desktop Bridge (reload, snapshots), window capture (PrintWindow), clicks |
+
+## New in 1.8.0
+
+- **Is my model a star schema?** `check_report(action='star_schema')` sorts the tables into facts (what happened) and
+  dimensions (who, what, where, when) and says in plain words what does not fit: links between two fact tables,
+  many-to-many and two-way links, snowflakes, descriptions repeated in a fact table, facts without a date table and
+  tables without a link. With the report open it also finds rows whose key has no match, which show up as (Blank).
+  It works on the saved files too, and changes nothing.
+- Fixed: `check_report(action='copilot')` said that a model has no date table when the table was not marked as one and
+  not called "Date" or "Calendar".
 
 ## New in 1.7.0
 
@@ -332,7 +343,7 @@ A wrong or missing argument returns `[BAD_ARGUMENTS]` with what that action take
   Also GIF recording, hover, click and slicer clicks.
 - `check_report` review: layout, text contrast (WCAG AA), font and colour consistency, grid alignment, saved slicer
   selections, alt text, R/Python visuals, measure descriptions and number formats. `action='copilot'` checks the
-  model's names and descriptions for AI. `auto_layout` templates on an 8 px grid; mobile layout.
+  model's names and descriptions for AI, `action='star_schema'` its tables and links. `auto_layout` templates on an 8 px grid; mobile layout.
 
 **Speed and animations**
 - `performance_audit`: every visual's query time (cold and warm) and why the slowest ones are slow, model weight (biggest and highest-cardinality
