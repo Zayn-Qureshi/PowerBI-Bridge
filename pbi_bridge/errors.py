@@ -25,7 +25,9 @@ RULES: list[tuple[str, str, str]] = [
     ("NEEDS_REFRESH", r"does not hold any data because it needs to be recalculated or refreshed",
      "Load the data: desktop(action='refresh'), then run the query again."),
     ("CONNECTION_LOST_DURING_SAVE", r"CONNECTION_LOST_DURING_SAVE", "Check describe_model to see whether the change landed before repeating it."),
-    ("NO_DESKTOP", r"Power BI Desktop is not running|No Power BI Desktop report is open", "Open the report: open_report(pbip_path)."),
+    ("NO_DESKTOP", r"Power BI Desktop is not running|No Power BI Desktop report is open", "Open the report: open_report(pbip_path). If that is not possible, the "
+     "project's files are still enough for describe_model (tables, columns, measures) and check_report(action='review'), "
+     "but say that the numbers are unchecked."),
     ("MULTIPLE_REPORTS", r"Several reports are open", "Say which one: connect(report='Name')."),
     ("SAVE_FAILED", r"SAVE_FAILED", "A Desktop dialog may be waiting: doctor(windows=True) shows it. Nothing was closed or changed."),
     ("UNSAVED_CHANGES", r"UNSAVED_CHANGES", "Close with save=True (keeps the work), or force=True only if the changes should be thrown away."),

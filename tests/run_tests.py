@@ -1,5 +1,6 @@
 """PowerBI-Bridge test suite. Always works on a throwaway copy of a project, never on the original.
 
+    .venv\\Scripts\\python.exe tests\\run_tests.py --part=1/3         # a third of them (run 1/3, 2/3 and 3/3 side by side)
     .venv\\Scripts\\python.exe tests\\run_tests.py                    # offline tests on tests/sample (Desktop not needed)
     .venv\\Scripts\\python.exe tests\\run_tests.py --live             # also open the copy in Power BI Desktop
     .venv\\Scripts\\python.exe tests\\run_tests.py <path to a .pbip>  # another project instead of the sample
@@ -109,7 +110,7 @@ def t_edit_batch(copy: Path):
         {"tool": "visual", "action": "add_textbox", "args": {"page": page, "text": "new style", "y": 690, "height": 20}},
         {"tool": "add_textbox", "args": {"page": page, "text": "old style", "x": 700, "y": 690, "height": 20}}]})
     assert out["ok"] and len(out["steps"]) == 2, out
-    assert out["undo"].startswith("backup(action='rollback', backup_id="), out["undo"]
+    assert out["undo"].startswith("backup(action='undo', point="), out["undo"]
     call("backup", {"action": "rollback", "backup_id": out["undo"].split("'")[-2]})
     return "2 steps, rolled back"
 
@@ -284,12 +285,13 @@ def t_new(tmp: Path, copy: Path):
         "Expression": {"In": {"Expressions": [{"Column": {"Expression": {"SourceRef": {"Source": "r"}},
                                                           "Property": "Region"}}],
                               "Values": [[{"Literal": {"Value": "'West'"}}]]}}}}}]}
-    d = dc.filter_dax(flt)[0]
+    text, d = dc.filter_dax(flt)[0]
+    assert text == 'NOT (Region[Region] IN {"West"})', text
     assert "NOT ('Region'[Region] IN {\"West\"})" in d, d
     cmpf = {"From": [{"Name": "s", "Entity": "Sales"}], "Where": [{"Condition": {"Comparison": {
         "ComparisonKind": 2, "Left": {"Column": {"Expression": {"SourceRef": {"Source": "s"}}, "Property": "Qty"}},
         "Right": {"Literal": {"Value": "5L"}}}}}]}
-    assert ">= 5" in dc.filter_dax(cmpf)[0]
+    assert ">= 5" in dc.filter_dax(cmpf)[0][1]
     try:
         dc.filter_dax({"From": [], "Where": [{"Condition": {"TopN": {}}}]})
         raise AssertionError("TopN should be untranslatable")
@@ -1274,6 +1276,206 @@ def t_pages(tmp: Path, copy: Path):
     call("project", {"action": "set", "pbip_path": str(copy)})
 
 
+@test("AI round fixes: model from files, undo points in words, reusable field names, shared layout row, hidden tabs")
+def t_ai_findings(tmp: Path):
+    import shutil
+    from types import SimpleNamespace as NS
+    from pbi_bridge import desktop, server as s
+    root = tmp / "ai"
+    shutil.copytree(Path(__file__).parent / "sample", root)
+    call("project", {"action": "set", "pbip_path": str(root / "Sample.pbip")})
+    p, conn, real = s.S.project, s.S.conn, desktop.list_instances
+    f = p.model_dir / "definition" / "tables" / "Sales.tmdl"
+    f.write_text(f.read_text(encoding="utf-8").replace("\tpartition Sales", "\tcolumn 'Big = one' = Sales[Amount] > 100\n"
+                 "\t\tisHidden\n\n\tpartition Sales", 1), encoding="utf-8")
+    (f.parent.parent / "relationships.tmdl").write_text(
+        "relationship r1\n\tisActive: false\n\tfromColumn: Sales.Region\n\ttoColumn: 'My Regions'.'The Region'\n", encoding="utf-8")
+    desktop.list_instances, s.S.conn = (lambda: []), None
+    try:
+        m = call_json("describe_model", {})
+        cols = {c["name"]: c for c in m["tables"][0]["columns"]}
+        assert m["source"] == "files" and "roles" in m["note"] and "roles" not in m, m
+        assert cols["Big = one"]["type"] == "Calculated" and cols["Big = one"]["hidden"] and cols["Amount"]["dataType"] == "int64", cols
+        assert {x["name"]: x["expression"] for x in m["tables"][0]["measures"]}["Total Sales"] == "SUM(Sales[Amount])"
+        r = m["relationships"][0]
+        assert (r["fromTable"], r["toTable"], r["toColumn"], r["active"]) == ("Sales", "My Regions", "The Region", False), r
+        two = [{"port": 1, "report": "A", "pid": 1}, {"port": 2, "report": "B", "pid": 2}]
+        desktop.list_instances = lambda: two
+        try:
+            call("describe_model", {})
+            raise AssertionError("with two reports open the files must not be used silently")
+        except Exception as e:
+            assert "MULTIPLE_REPORTS" in str(e), e
+        desktop.list_instances = lambda: []
+        chart = next(v for v in p.list_visuals("Overview") if "Chart" in v["type"])
+        assert chart["fields"] == {"Category": ["Sales[Product]"], "Y": ["Sales[Total Sales]"]}, chart
+        card = next(v for v in p.list_visuals("Overview") if v["title"] == "Average sale")
+        out = call_json("edit_report", {"steps": [
+            {"tool": "visual", "action": "delete", "args": {"page": "Overview", "visual": card["name"]}},
+            {"tool": "page", "action": "auto_layout", "args": {"page": "Overview"}}]})
+        top = [v["position"] for v in p.list_visuals("Overview") if v["type"] in ("card", "slicer")]
+        assert len(top) == 2 and top[0]["y"] == top[1]["y"] and top[0]["width"] < 700, top
+        assert p.timeline()[-1]["label"] == "visual delete: 'Average sale' on Overview; page auto_layout on Overview", p.timeline()[-1]
+        call("visual", {"action": "delete", "page": "Overview", "visual": "Sales by product"})
+        assert p.timeline()[-1]["label"] == "visual delete: 'Sales by product' on Overview", p.timeline()[-1]
+        point = out["undo"].split("point='")[1][:-2]
+        call("backup", {"action": "undo", "point": point})
+        assert len(p.list_visuals("Overview")) == 6
+    finally:
+        desktop.list_instances, s.S.conn = real, conn
+    # what the second AI round asked for: alt text and place in one step, readable filters, the grid, the back button
+    r = call_json("visual", {"action": "add", "page": "Overview", "visual_type": "card", "fields": {"Values": ["Sales[Total Sales]"]},
+                             "title": "Sum", "alt_text": "Total sales"})
+    assert r["position"]["width"] and "Total sales" in json.dumps(p.get_visual_json("Overview", r["visual"])), r
+    try:
+        call("visual", {"action": "add", "page": "Overview", "visual_type": "card", "fields": {"Values": ["Sales[Total Sales]"]}, "alt_text": "x" * 251})
+        raise AssertionError("alt text over 250 characters must be refused")
+    except Exception as e:
+        assert "250" in str(e), e
+    assert not [v for v in p.list_visuals("Overview") if v["name"] != r["visual"] and v["title"] is None and v["type"] == "card"], "a refused visual leaves nothing"
+    r = call_json("filter", {"action": "add", "scope": "page", "page": "Overview", "field": "Sales[Region]", "values": ["North", "South"]})
+    assert r["applied"] == 'Sales[Region] IN {"North", "South"}', r
+    assert call_json("filter", {"action": "list", "scope": "page", "page": "Overview"})["applied"] == r["applied"]
+    assert call_json("format_visual", {"page": "Overview", "visual": "Sum", "data_labels": False, "title": "Sum 2"})["formatted"] == ["title", "data_labels"]
+    for columns in (1, 2, 3):
+        call("page", {"action": "auto_layout", "page": "Overview", "columns": columns})
+        places = [v["position"] for v in p.list_visuals("Overview")]
+        assert all(v[k] % 8 == 0 for v in places for k in ("x", "y", "width", "height")), (columns, places)
+        assert all(v["x"] + v["width"] <= 1280 for v in places), places
+    r = call_json("page", {"action": "drillthrough", "page": "Detail", "fields": ["Sales[Region]"]})
+    assert r["backButtonPosition"] == {"x": 16.0, "y": 16.0, "width": 40, "height": 40}, r
+    # every way to add up a column can be typed the way it is listed
+    from pbi_bridge.report import AGG_FUNCS, field_text
+    for agg in AGG_FUNCS:
+        expr, ref, _name = p.field_expr(f"{agg}(Sales[Amount])", p.make_resolver())
+        text = field_text({"field": expr, "queryRef": ref})
+        assert p.field_expr(text, p.make_resolver())[0] == expr, (agg, text)
+    tab = lambda n: NS(element_info=NS(name=n))   # noqa: E731
+    pages, get = [tab("Overview"), tab("Hidden Region details")], desktop._page_tabs
+    desktop._page_tabs = lambda *a: pages
+    try:
+        assert desktop._find_page_tab(None, desktop.plain("Region details"), None)[0] is pages[1]
+        pages.append(tab("Old Region details"))
+        assert desktop._find_page_tab(None, desktop.plain("Region details"), None)[0] is None, "two candidates: no guess"
+    finally:
+        desktop._page_tabs = get
+        desktop._TAB_CACHE.clear()
+
+
+@test("slow visuals: the value, the measure behind it and the DAX pattern are named; fast ones are left alone")
+def t_slow():
+    from pbi_bridge import slow
+    measures = {n.lower(): {"name": n, "table": "Sales", "expression": e} for n, e in {
+        "Sold": "SUM(Sales[Amount])",
+        "Margin": "DIVIDE([Heavy], [Sold]) // SUMX(Sales, [Sold])",
+        "Heavy": "SUMX('Sales', [Sold] * 2) + CALCULATE([Sold], FILTER(Sales, Sales[Region] = \"a, (b\"))"}.items()}
+    rows = {"sales": 50_000, "region": 4}
+    issues = lambda dax: " | ".join(r["issue"] for r in slow.dax_reasons(dax, rows, measures))   # noqa: E731
+    assert "SUMX works out [Sold] again for each of the 50,000 rows of Sales" in issues(measures["heavy"]["expression"])
+    assert "FILTER goes through all 50,000 rows of Sales" in issues(measures["heavy"]["expression"])
+    for fine in ("SUMX(Region, [Sold])", "SUMX(Sales, Sales[Amount] * 2)", "CALCULATE([Sold], Sales[Region] = \"x\")",
+                 "\"FORMAT(\" & [Sold]", "SUM('FORMAT (old)'[x])", "SUM(Sales[Amount]) -- DISTINCTCOUNT(x)", "SUMX(", ""):
+        assert issues(fine) == "", (fine, issues(fine))
+    assert "FILTER goes" not in issues("CALCULATE([Sold], FILTER(Sales, [Sold] > 100))"), "a condition on a measure needs its FILTER"
+    assert "through a table again" in issues("SUMX(Sales, COUNTROWS(FILTER(Sales, Sales[a] = 1)))")
+    assert [n for n, _a in slow.calls("A(B(1, 2), {3, 4}, 'x)'[y(])")] == ["A", "B"]
+    assert next(slow.calls("A(B(1, 2), {3, 4}, 'x)'[y(])"))[1] == ["B(1, 2)", "{3, 4}", "'x)'[y(]"]
+    asked: list[str] = []
+
+    class Model:   # Heavy is slow per region, everything that uses it too
+        def query(self, dax, max_rows=1):
+            asked.append(dax)
+            heavy = "[Heavy]" in dax or "[Margin]" in dax
+            return {"ms": (1900 if "SUMMARIZECOLUMNS" in dax else 100) if heavy else 40}
+    f = lambda n, kind="value": {"name": n, "kind": kind, "tables": ["Sales"], "dax": f"'Sales'[{n}]"}   # noqa: E731
+    clear, slow.tom.clear_cache = slow.tom.clear_cache, lambda c: None
+    try:
+        go = lambda fields, until: slow.explain(Model(), fields, ["KEEPFILTERS(x)"], measures, lambda t: rows.get(t, 0), until)   # noqa: E731
+        r = go([f("Region", "group"), f("Sold"), f("Margin")], time.time() + 60)
+        why = " | ".join(r["why"])
+        assert "Margin is the slowest value" in why and "for every Region" in why and "[Margin] spends its time in [Heavy]" in why, why
+        assert "the DAX of [Heavy]: SUMX works out [Sold]" in why and any("KEEPFILTERS(Sales[Column]" in x for x in r["fix"]), r
+        assert all("KEEPFILTERS(x)" in q for q in asked), "every part is timed with the visual's own filters"
+        assert go([f("Region", "group"), f("Sold")], time.time() + 60) is None
+        # a measure whose parts all look fast on their own: the ones it uses are read all the same
+        measures["margin"]["expression"], measures["mid"] = "[Mid]", {"name": "Mid", "table": "Sales", "expression": "[Heavy] + [Margin]"}
+        orig = Model.query
+        Model.query = lambda self, dax, max_rows=1: {"ms": 900 if "[Margin]" in dax else 40}
+        why = " | ".join(go([f("Margin")], time.time() + 60)["why"])
+        # a busy computer: two values near each other are not also called "the slowest", an impossible time is flagged
+        Model.query = lambda self, dax, max_rows=1: {"ms": 660 if "[Sold]" in dax and "[Margin]" in dax else 400 if "[Sold]" in dax
+                                                     else 420 if "[Margin]" in dax else 2300 if "[Mid]" in dax else 200}
+        r = go([f("Region", "group"), f("Sold"), f("Margin")], time.time() + 60)
+        busy = " | ".join(r["why"])
+        assert "spread over the values, slowest first: Margin" in busy and "is the slowest value" not in busy and "2300" not in busy, r
+        assert "unsteady" in r["note"], r
+        Model.query = orig
+        assert "spends" not in why and "the DAX of [Heavy]: SUMX works out [Sold]" in why, why
+        assert "time limit" in go([f("Region", "group"), f("Margin")], 0)["note"], "out of time: says so, does not go on"
+    finally:
+        slow.tom.clear_cache = clear
+
+
+@test("Copilot check: descriptions, names, keys, text dates, date table; same answer from TMDL as written; nothing changed")
+def t_copilot(tmp: Path):
+    import shutil
+    from pbi_bridge import copilot, desktop, server as s
+    assert copilot.name_problem("Total Sales") is None and copilot.name_problem("Region") is None
+    for ok in ("Order ID", "SKU", "VAT %", "Sales YTD", "Year", "Umsatz je Kunde", "Why", "Менеджер", "Km"):
+        assert copilot.name_problem(ok) is None, (ok, copilot.name_problem(ok))
+    for bad in ("CustAmt", "Column1", "Table 2", "avg_price", "Sls Rgn", "Cstmr"):
+        assert copilot.name_problem(bad), bad
+    long = "Long. " * 40
+    t = copilot.tmdl_objects(
+        "/// All orders\ntable Orders\n\tlineageTag: x\n\n\t/// " + long + "\n\tmeasure 'Total: = Sales' = ```\n\t\t\tVAR column = 1\n\t\t\tRETURN 2\n\t\t\t```\n"
+        "\t\tformatString: 0\n\n\tmeasure Hid =\n\t\t\t1 + 1\n\t\tisHidden\n\n\tcolumn CustID\n\t\tdataType: int64\n\t\tsummarizeBy: sum\n\t\tsourceColumn: CustID\n\n"
+        "\t\tannotation SummarizationSetBy = Automatic\n\n\tcolumn 'Ship Date' = \"x\"\n\t\tdataType: string\n\n\tpartition Orders = m\n\t\tmode: import\n\t\tsource =\n\t\t\t\tcolumn = 1\n")
+    assert len(t) == 1 and t[0]["description"] == "All orders" and not t[0]["hidden"], t
+    assert [(m["name"], m["hidden"]) for m in t[0]["measures"]] == [("Total: = Sales", False), ("Hid", True)], t[0]["measures"]
+    assert [(c["name"], c["dataType"], c["summarizeBy"]) for c in t[0]["columns"]] == [("CustID", "int64", "sum"), ("Ship Date", "string", "")], t
+    customers = {"name": "Customers", "description": "Who buys", "hidden": False, "dateTable": False, "measures": [],
+                 "columns": [{"name": "CustID", "description": "Key", "hidden": False, "dataType": "int64", "summarizeBy": "none"},
+                             {"name": "Since", "description": "First order", "hidden": False, "dataType": "datetime", "summarizeBy": "none"}]}
+    secret = {**customers, "name": "Tmp1", "hidden": True}
+    f = copilot.findings({"tables": t + [customers, secret], "relationships": [
+        {"fromTable": "Orders", "fromColumn": "CustID", "toTable": "Customers", "toColumn": "CustID"}]})
+    text = " | ".join(f"{x['issue']} {x['detail']}" for x in f)
+    for want in ("longer than 200", "Orders[CustID]: short for customer?", "Customers[CustID] = ", "1 visible key column(s) that only link tables ['Orders[CustID]']",
+                 "added up ['Orders[CustID]']", "stored as text ['Orders[Ship Date]']", "no date table", "2 column(s) without a description"):
+        assert want in text or (want.startswith("Customers[CustID] = ") and "Orders[CustID] = Customers[CustID]" in text), (want, text)
+    assert "Hid" not in text and "Tmp1" not in text and "table(s) without" not in text, text
+    root = tmp / "copilot"
+    shutil.copytree(Path(__file__).parent / "sample", root)
+    call("project", {"action": "set", "pbip_path": str(root / "Sample.pbip")})
+    before = {x: x.read_bytes() for x in root.rglob("*.tmdl")}
+    conn, real = s.S.conn, desktop.list_instances
+    desktop.list_instances, s.S.conn = (lambda: []), None
+    try:
+        r = call_json("check_report", {"action": "copilot"})
+    finally:
+        desktop.list_instances, s.S.conn = real, conn
+    assert r["source"] == "model files" and "Prep data for AI" in r["notChecked"] and "2 measure(s) without" in r["findings"][0]["issue"], r
+    assert before == {x: x.read_bytes() for x in root.rglob("*.tmdl")}
+
+
+@test("hover picture: the whole tooltip page, also the part outside the visual; other changes are left out")
+def t_hover_box():
+    from PIL import Image, ImageDraw
+    from pbi_bridge import desktop as d
+
+    before = Image.new("RGB", (800, 600), "white")
+    ImageDraw.Draw(before).rectangle((100, 300, 400, 500), fill=(240, 100, 60))
+    after = before.copy()
+    dr = ImageDraw.Draw(after)
+    dr.rectangle((300, 120, 700, 420), fill="white", outline=(40, 40, 40))   # a tooltip page: mostly empty, thin outline
+    dr.rectangle((560, 200, 600, 220), fill=(20, 30, 60))                    # its number, far from the visual
+    dr.rectangle((20, 20, 60, 60), fill=(20, 30, 60))                        # another visual changed
+    visual = (110, 350, 410, 550)                                            # screen position: the area starts at 10, 50
+    box = d.tooltip_box((10, 50, 810, 650), visual, (before, before), after)
+    assert all(abs(x - y) <= 8 for x, y in zip(box, (110, 170, 711, 550))), box
+    assert d.tooltip_box((10, 50, 810, 650), visual, (before, before), before) == list(visual)
+
+
 @test("check command: good projects pass, broken files fail, nothing to check is never a pass, nothing is changed")
 def t_check(tmp: Path):
     import contextlib
@@ -1662,31 +1864,21 @@ def main() -> int:
     src = Path(args[0]).resolve() if args else ROOT / "tests" / "sample" / "Sample.pbip"
     if not src.is_file():
         sys.exit(__doc__)
+    # --part=2/3: every third test, from the second one. Three such runs side by side are the whole suite.
+    part, parts = map(int, next((a[7:] for a in sys.argv if a.startswith("--part=")), "1/1").split("/"))
     copy = make_copy(src)
     tmp = copy.parent
     print(f"testing on a copy: {copy}")
     try:
-        t_tools()
-        t_errors()
-        t_doctor()
-        t_lint(tmp)
-        t_design(copy)
-        t_edit_batch(copy)
-        t_io(tmp, copy)
-        t_new(tmp, copy)
-        t_fixes(tmp, copy)
-        t_lane(tmp, copy)
-        t_snapshot(tmp)
-        t_refresh(tmp)
-        t_json_text(tmp)
-        t_schema_undo(tmp, copy)
-        t_backup_ways(tmp)
-        t_quality(tmp, copy)
-        t_pages(tmp, copy)
-        t_check(tmp)
-        t_save_complete(tmp)
-        t_safe(tmp, copy)
-        t_update(tmp)
+        import pbi_bridge.server  # noqa: F401  (first: the other modules register their tools with it)
+        tests = [lambda: t_tools(), lambda: t_errors(), lambda: t_doctor(), lambda: t_lint(tmp), lambda: t_design(copy),
+                 lambda: t_edit_batch(copy), lambda: t_io(tmp, copy), lambda: t_new(tmp, copy), lambda: t_fixes(tmp, copy),
+                 lambda: t_lane(tmp, copy), lambda: t_snapshot(tmp), lambda: t_refresh(tmp), lambda: t_json_text(tmp),
+                 lambda: t_schema_undo(tmp, copy), lambda: t_backup_ways(tmp), lambda: t_quality(tmp, copy),
+                 lambda: t_pages(tmp, copy), lambda: t_hover_box(), lambda: t_ai_findings(tmp), lambda: t_slow(), lambda: t_copilot(tmp), lambda: t_check(tmp),
+                 lambda: t_save_complete(tmp), lambda: t_safe(tmp, copy), lambda: t_update(tmp)]
+        for t in tests[part - 1::parts]:
+            t()
         if "--live" in sys.argv:
             try:
                 t_live(copy)

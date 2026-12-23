@@ -89,14 +89,15 @@ def _pred(cond: dict, alias: dict) -> tuple[tuple[str, str], str]:
     raise Untranslatable(f"condition {next(iter(cond), '?')}")
 
 
-def filter_dax(f: dict) -> list[str]:
-    """PBIR filter (the 'filter' object with From/Where) -> DAX table filters for SUMMARIZECOLUMNS/CALCULATETABLE."""
+def filter_dax(f: dict) -> list[tuple[str, str]]:
+    """PBIR filter (the 'filter' object with From/Where) -> [(the condition to read, the same as a DAX table filter
+    for SUMMARIZECOLUMNS/CALCULATETABLE)]."""
     alias = {x["Name"]: x.get("Entity") for x in f.get("From", [])}
     out = []
     for w in f.get("Where", []):
         (t, c), p = _pred(w["Condition"], alias)
         col = f"{tom.q(t)}{tom.b(c)}"
-        out.append(f"KEEPFILTERS(FILTER(ALL({col}), {p.replace('{c}', col)}))")
+        out.append((p.replace("{c}", f"{t}[{c}]")[:200], f"KEEPFILTERS(FILTER(ALL({col}), {p.replace('{c}', col)}))"))
     return out
 
 
@@ -105,7 +106,7 @@ def _filters_of(doc: dict, where: str, out: list, skipped: list) -> None:
         if "filter" not in f:
             continue
         try:
-            out.extend((where, d) for d in filter_dax(f["filter"]))
+            out.extend((f"{where} filter: {text}", d) for text, d in filter_dax(f["filter"]))
         except Untranslatable as e:
             skipped.append(f"{where} filter {f.get('name')}: {e}")
 
@@ -182,7 +183,7 @@ def _error_cause(c: tom.Connection, fields: list[dict], flist: list[tuple[str, s
     bad = [w for i, (w, _x) in enumerate(flist) if runs([x for j, (_w, x) in enumerate(flist) if j != i])]
     if bad:
         return {"cause": f"filter: {bad}",
-                "fix": f"The {bad[0]} filter fails (its field was renamed or deleted, or its value has the wrong "
+                "fix": f"This one fails: {bad[0]} (its field was renamed or deleted, or its value has the wrong "
                        "type). List filters with filter(action='list') and remove or recreate it."}
     if flist and runs([]):
         return {"cause": "filters together",
@@ -191,27 +192,34 @@ def _error_cause(c: tom.Connection, fields: list[dict], flist: list[tuple[str, s
             "fix": "A field or measure of the visual is missing or its DAX fails: check the names with "
                    "describe_model, or dax(action='validate') on the measure."}
 
-def _query_check(p: rpt.ReportProject, pid: str, c: tom.Connection) -> list[dict]:
+def page_filters(p: rpt.ReportProject, pid: str) -> tuple[list, list, list, list, list, dict]:
+    """What filters the visuals of a page, as (what it is, DAX filter), and what could not be translated:
+    (visual.json documents, report and page filters, slicer selections, skipped, skipped slicers, page.json)."""
     report_f, skipped_r = [], []
     _filters_of(read_json(p.definition / "report.json"), "report", report_f, skipped_r)
     pj = read_json(p.pages_dir / pid / "page.json")
     page_f, skipped_p = [], []
     _filters_of(pj, "page", page_f, skipped_p)
-    docs = [(vf, read_json(vf)) for vf in sorted((p.pages_dir / pid / "visuals").glob("*/visual.json"))]
+    docs = [read_json(vf) for vf in sorted((p.pages_dir / pid / "visuals").glob("*/visual.json"))]
     slicer_f, skipped_s = [], []
-    for _vf, d in docs:   # a slicer's saved selection filters the other visuals on its page
+    for d in docs:   # a slicer's saved selection filters the other visuals on its page
         if d.get("visual", {}).get("visualType") in SLICERS:
             sf = _slicer_filter(d)
             if sf:
                 title = rpt._visual_title(d) or d.get("name")
                 try:
-                    slicer_f.extend((f"slicer {title}", x) for x in filter_dax(sf))
+                    slicer_f.extend((f"slicer {title}: {text}", x) for text, x in filter_dax(sf))
                 except Untranslatable as e:
                     skipped_s.append(f"slicer {title}: {e}")
+    return docs, report_f + page_f, slicer_f, skipped_r + skipped_p, skipped_s, pj
+
+
+def _query_check(p: rpt.ReportProject, pid: str, c: tom.Connection) -> list[dict]:
+    docs, shared_f, slicer_f, skipped, skipped_s, pj = page_filters(p, pid)
     interactions = bool(pj.get("visualInteractions"))
     out = []
     table_rows: dict[str, int] = {}
-    for _vf, d in docs:
+    for d in docs:
         v = d.get("visual", {})
         vtype = v.get("visualType") or ("group" if "visualGroup" in d else "?")
         if vtype in NO_DATA_TYPES or not v:
@@ -226,9 +234,9 @@ def _query_check(p: rpt.ReportProject, pid: str, c: tom.Connection) -> list[dict
             out.append(item)
             continue
         others = slicer_f if vtype not in SLICERS else []
-        flist = report_f + page_f + others + own_f
+        flist = shared_f + others + own_f
         dax = visual_query(fields, [x[1] for x in flist])
-        unverified = skipped_r + skipped_p + (skipped_s if vtype not in SLICERS else []) + skipped_v
+        unverified = skipped + (skipped_s if vtype not in SLICERS else []) + skipped_v
         if interactions and vtype not in SLICERS and others:
             unverified.append("the page has edited visual interactions: slicers may not filter this visual")
         if any(f["kind"] == "unknown" for f in fields):
@@ -459,7 +467,8 @@ def _screen_compare(item: dict, el, label: str) -> None:
         if r and r["rows"]:
             vals = {str(row[0]) for row in r["rows"] if row and row[0] is not None}
             seen = vals & shown
-            item["screen"] = f"{len(seen)} of {len(vals)} values visible"
+            item["screen"] = (f"{len(seen)} of {len(vals)} values visible" if seen else
+                              "its values are not on the screen now (a closed dropdown, for example)")
         return
     item["screen"] = ("custom visual: numbers not readable on screen, query and error checks only"
                       if len(vtype) > 30 else "no visual error shown (numbers of this visual type are not readable)")
@@ -513,7 +522,7 @@ def _screen_check(p: rpt.ReportProject, pid: str, items: list[dict], inst: dict)
 
 @mcp.tool()
 def check_data(page: Optional[str] = None, screen: bool = True) -> dict:
-    """Does every visual show the right data? Runs each visual's query (with its filters and saved slicer
+    """Does every visual show the right data? (Needs the report open.) Runs each visual's query (with its filters and saved slicer
     selections) and reports errors and empty results with the reason. screen=True (report open) also compares what
     Desktop shows with the model. page: one page; default all pages (screen check on the page Desktop shows)."""
     p = _project()

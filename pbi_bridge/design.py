@@ -459,7 +459,11 @@ def edit_report(steps: list[dict], reopen: bool = True, screenshot_page: Optiona
     results = []
     had = set(p.list_backups())
     try:
-        first_backup = p.backup("edit-report")
+        about = rpt.ABOUT.set([(str(st.get("tool")), str(st.get("action") or ""), dict(st.get("args") or {})) for st in steps])
+        try:
+            first_backup = p.backup("edit-report")
+        finally:
+            rpt.ABOUT.reset(about)
         S.batch = True
         try:
             for i, (name, fn, args) in enumerate(plan, 1):
@@ -502,7 +506,7 @@ def edit_report(steps: list[dict], reopen: bool = True, screenshot_page: Optiona
             _live_finish(p, live, True, reopen=reopen)
         raise
     check = p.validate(fetch_schemas=False)
-    out = {"steps": results, "ok": all(r["ok"] for r in results) and check["ok"], "undo": f"backup(action='rollback', backup_id='{first_backup}')"}
+    out = {"steps": results, "ok": all(r["ok"] for r in results) and check["ok"], "undo": f"backup(action='undo', point='{first_backup}')"}
     if failed:
         out["note"] = ("Steps before the failed one were applied (the failed step changed nothing). To make the "
                        "whole batch all-or-nothing, pass all_or_nothing=True.")

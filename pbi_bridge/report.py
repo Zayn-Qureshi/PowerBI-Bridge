@@ -11,6 +11,7 @@ Layout handled (PBIR, "enhanced report format"):
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import re
@@ -81,6 +82,7 @@ AGG_FUNCS = {
     "sum": (0, "Sum"), "avg": (1, "Avg"), "average": (1, "Avg"), "count": (2, "Count"),
     "min": (3, "Min"), "max": (4, "Max"), "countnonnull": (5, "CountNonNull"),
     "median": (6, "Median"), "stdev": (7, "StandardDeviation"), "var": (8, "Variance"),
+    "standarddeviation": (7, "StandardDeviation"), "variance": (8, "Variance"),   # as field_text writes them
 }
 NUMERIC_TYPES = {"int64", "integer", "int", "double", "decimal", "number", "currency"}
 
@@ -246,23 +248,73 @@ def read_model_fields(semantic_model_dir: Path) -> dict[str, dict[str, dict]]:
                     current = {"kind": "measure", "dataType": None}
                     out[table][_tmdl_name(stripped[8:])] = current
                 elif table and indent > 0 and stripped.startswith("column "):
+                    name = _tmdl_name(stripped[7:])
                     current = {"kind": "column", "dataType": None}
-                    out[table][_tmdl_name(stripped[7:])] = current
+                    if re.match(r"('(?:[^']|'')*'|[^\s=]+)\s*=", stripped[7:].strip()):
+                        current["calculated"] = True
+                    out[table][name] = current
                 elif current is not None and stripped.startswith("dataType:"):
                     current["dataType"] = stripped.split(":", 1)[1].strip().lower()
+                elif current is not None and re.match(r"isHidden(\s*:\s*true)?$", stripped):
+                    current["hidden"] = True
     bim = semantic_model_dir / "model.bim"
     if not out and bim.is_file():
         model = read_json(bim).get("model", {})
         for t in model.get("tables", []):
             d = out.setdefault(t["name"], {})
             for c in t.get("columns", []):
-                d[c["name"]] = {"kind": "column", "dataType": str(c.get("dataType", "")).lower() or None}
+                d[c["name"]] = {"kind": "column", "dataType": str(c.get("dataType", "")).lower() or None,
+                                **({"calculated": True} if c.get("type") == "calculated" else {}),
+                                **({"hidden": True} if c.get("isHidden") else {})}
             for m in t.get("measures", []):
                 d[m["name"]] = {"kind": "measure", "dataType": None}
     return out
 
 
+def read_model_relationships(semantic_model_dir: Path) -> list[dict]:
+    """The relationships in the model files, with the names tom.relationship_info uses."""
+    out: list[dict] = []
+    f = semantic_model_dir / "definition" / "relationships.tmdl"
+    if f.is_file():
+        for line in f.read_text(encoding="utf-8-sig").splitlines():
+            s = line.strip()
+            if s.startswith("relationship "):
+                out.append({"name": _tmdl_name(s[13:]), "active": True})
+            elif out and (m := re.match(r"(from|to)Column:\s*('(?:[^']|'')*'|[^.]+)\.(.+)$", s)):
+                out[-1][f"{m[1]}Table"], out[-1][f"{m[1]}Column"] = _tmdl_name(m[2]), _tmdl_name(m[3])
+            elif out and s.replace(" ", "") == "isActive:false":
+                out[-1]["active"] = False
+            elif out and s.startswith("crossFilteringBehavior:"):
+                out[-1]["crossFilter"] = s.split(":", 1)[1].strip()
+    elif (semantic_model_dir / "model.bim").is_file():
+        for r in read_json(semantic_model_dir / "model.bim").get("model", {}).get("relationships", []):
+            out.append({k: r.get(k) for k in ("name", "fromTable", "fromColumn", "toTable", "toColumn")}
+                       | {"active": r.get("isActive", True)}
+                       | ({"crossFilter": r["crossFilteringBehavior"]} if "crossFilteringBehavior" in r else {}))
+    return out
+
+
+# What the running tool call does, in words, for the undo points it makes: (tool, action, arguments) of every step.
+ABOUT: contextvars.ContextVar[Optional[list[tuple[str, str, dict]]]] = contextvars.ContextVar("ABOUT", default=None)
+
+
 # ---------------------------------------------------------------- project
+
+
+def field_text(projection: dict) -> Optional[str]:
+    """A field of a visual the way the tools take it: 'Table[Field]' or 'Sum(Table[Column])'. Anything else (a date
+    hierarchy level, a sparkline) keeps the name Power BI gave it."""
+    e = projection.get("field") or {}
+    agg = None
+    if "Aggregation" in e:
+        agg = next((label for fn, label in AGG_FUNCS.values() if fn == e["Aggregation"].get("Function")), "")
+        e = e["Aggregation"].get("Expression") or {}
+    ref = e.get("Column") or e.get("Measure") or {}
+    table = ref.get("Expression", {}).get("SourceRef", {}).get("Entity")
+    if not table or not ref.get("Property") or agg == "":
+        return projection.get("queryRef")
+    text = f"{table}[{ref['Property']}]"
+    return f"{agg}({text})" if agg else text
 
 
 class ReportProject:
@@ -545,7 +597,7 @@ class ReportProject:
         both = bool(model and self.model_dir and (self.model_dir / "definition").is_dir())
         if both:
             shutil.copytree(self.model_dir / "definition", dest / "model")
-        self.timeline_add("both" if both else "report", dest.name, label)
+        self.timeline_add("both" if both else "report", dest.name, self._about() or label)
         backups = sorted(d for d in self.backup_root.iterdir() if d.is_dir() and (d / "definition").is_dir())
         if len(backups) > 40:
             for old in backups[:-40]:
@@ -553,6 +605,25 @@ class ReportProject:
             self._prune_blobs()
         self.last_backup = dest.name
         return dest.name
+
+    def _about(self) -> str:
+        """The running edit in words, for the list of undo points: "visual delete: 'Sales by product' on Overview"."""
+        steps = ABOUT.get() or []
+        texts = []
+        for tool, action, args in steps[:3]:
+            page, visual = args.get("page"), args.get("visual")
+            try:
+                if page and visual:
+                    d = read_json(self._visual_path(self.resolve_page(str(page)), str(visual)))
+                    visual = _visual_title(d) or d.get("visual", {}).get("visualType") or visual
+                if page:
+                    page = self._page_display(self.resolve_page(str(page)))
+            except (ReportError, OSError, ValueError):
+                pass   # e.g. a page that an earlier step of the same edit adds
+            what = visual or args.get("title") or args.get("visual_type") or args.get("field") or args.get("display_name")
+            text = f"{tool} {action}".strip() + (f": '{str(what)[:60]}'" if what else "")
+            texts.append(text + (f" on {str(page)[:60]}" if page else ""))
+        return "; ".join(texts) + (f"; +{len(steps) - 3} more" if len(steps) > 3 else "")
 
     def differs_from_backup(self, backup_id: str) -> bool:
         """True if the report definition or its resource files are not what they were at this backup."""
@@ -781,7 +852,7 @@ class ReportProject:
             d = read_json(vj)
             v = d.get("visual", {})
             fields = {
-                role: [pr.get("queryRef") for pr in st.get("projections", [])]
+                role: [field_text(pr) for pr in st.get("projections", [])]
                 for role, st in v.get("query", {}).get("queryState", {}).items()
             }
             out.append({
@@ -986,6 +1057,8 @@ class ReportProject:
 
     def add_back_button(self, pid: str, size: float = 40) -> str:
         x, y, w, h, _ = self.place(pid, size, size)
+        if not any((self.pages_dir / pid / "visuals").glob("*/visual.json")):
+            x = y = 16.0   # where auto_layout puts it too
         vid, z = new_id(), self._next_z(pid)
         write_json(self.pages_dir / pid / "visuals" / vid / "visual.json", {
             "$schema": self.schemas()["visual"], "name": vid,
@@ -1274,7 +1347,7 @@ class ReportProject:
         for role in list(state):
             before = len(state[role]["projections"])
             state[role]["projections"] = [p for p in state[role]["projections"]
-                                          if p.get("queryRef") != field_query_ref and p.get("nativeQueryRef") != field_query_ref]
+                                          if field_query_ref not in (p.get("queryRef"), p.get("nativeQueryRef"), field_text(p))]
             removed += before - len(state[role]["projections"])
             if not state[role]["projections"]:
                 del state[role]
@@ -1447,7 +1520,7 @@ class ReportProject:
         return []
 
     def auto_layout(self, page: str, columns: int = 2, margin: int = 16, header_height: int = 0) -> list[dict]:
-        """Grid layout of all non-textbox visuals; slicers form a row at the top."""
+        """Grid layout of all non-textbox visuals: slicers in a row at the top, then cards; a few of both share a row."""
         pid = self.resolve_page(page)
         pw, ph = self._page_size(pid)
         items = []
@@ -1467,21 +1540,27 @@ class ReportProject:
             if not row:
                 return
             w = (pw - margin * (len(row) + 1)) / len(row)
+            height = float(height // 8 * 8)
             for idx, (vj, d) in enumerate(row):
                 pos = d.setdefault("position", {})
-                pos.update({"x": margin + idx * (w + margin), "y": y, "width": w, "height": height})
+                # the edges go to the 8 px grid, not the sizes, so the gaps stay equal
+                left, right = (round(e / 8) * 8.0 for e in (margin + idx * (w + margin), margin + idx * (w + margin) + w))
+                pos.update({"x": left, "y": y, "width": right - left, "height": height})
                 write_json(vj, d)
                 result.append({"name": d.get("name"), **{k: round(pos[k]) for k in ("x", "y", "width", "height")}})
             y += height + margin
 
         for vj, d in top:
             pos = d.setdefault("position", {})
-            pos.update({"x": margin, "y": y, "width": pw - 2 * margin, "height": pos.get("height", 50)})
+            pos.update({"x": margin, "y": y, "width": pw - 2 * margin, "height": -(-pos.get("height", 48) // 8) * 8.0})
             write_json(vj, d)
-            result.append({"name": d.get("name"), "x": margin, "y": y})
+            result.append({"name": d.get("name"), **{k: round(pos[k]) for k in ("x", "y", "width", "height")}})
             y += pos["height"] + margin
-        place(slicers, 60)
-        place(cards, 110)
+        if slicers and cards and len(slicers) + len(cards) <= 5:
+            place(cards + slicers, 112)   # alone in a row, one card or slicer would be stretched across the page
+        else:
+            place(slicers, 64)
+            place(cards, 112)
         rows = [rest[i:i + columns] for i in range(0, len(rest), columns)]
         if rows:
             avail = ph - y - margin

@@ -17,6 +17,7 @@ py -3.12 -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 .venv\Scripts\python.exe get_libs.py       # Microsoft's Analysis Services DLLs from nuget.org into lib\
 .venv\Scripts\python.exe tests\run_tests.py          # tests on a temp copy of tests\sample (made-up data)
+.venv\Scripts\python.exe tests\run_tests.py --part=1/4   # a quarter of them; run 1/4 to 4/4 side by side
 .venv\Scripts\python.exe tests\run_tests.py --live   # also opens the copy in Power BI Desktop
 .venv\Scripts\python.exe build.py          # dist\: exe folder, .mcpb, zip, SHA256SUMS.txt (the built exe is smoke-tested)
 ```
@@ -131,7 +132,8 @@ and changes nothing, so it can run on GitHub for every pull request. Copy
 | `pbi_bridge/datacheck.py` | `check_report(action='data')`: every visual's numbers vs the model and the screen |
 | `pbi_bridge/update.py` | Check for updates: the latest GitHub release vs this version |
 | `pbi_bridge/register.py`, `panel.py`, `panel_ui.py` | Adding it to AI apps, install/uninstall, the control panel |
-| `pbi_bridge/perf.py` | `performance_audit`, animation measuring and the animation lint |
+| `pbi_bridge/perf.py`, `slow.py` | `performance_audit`: timings, why a visual is slow, animation measuring and lint |
+| `pbi_bridge/copilot.py` | `check_report(action='copilot')`: names, descriptions and links an AI depends on |
 | `pbi_bridge/design.py` | Design checks for `review_report`, `auto_layout` templates, `edit_report` |
 | `pbi_bridge/quality.py` | Review checks for alt text, R/Python visuals, measure descriptions and number formats |
 | `pbi_bridge/check.py` | `--check`: projects from their files alone, for GitHub and other build servers |
@@ -141,6 +143,23 @@ and changes nothing, so it can run on GitHub for every pull request. Copy
 | `pbi_bridge/tom.py` | Live model: connection, model edits, TMSL (`"database": "current"` allowed), refresh, cache clearing |
 | `pbi_bridge/report.py` | PBIR report files: pages, visuals, filters, backups, validation |
 | `pbi_bridge/desktop.py` | Desktop window: find/open/save/close, popups, canvas location, Desktop Bridge (reload, snapshots), window capture (PrintWindow), clicks |
+
+## New in 1.7.0
+
+- **Why a visual is slow:** `performance_audit` now takes the slowest visuals apart. It names the value and the measure
+  that cost the time, also when that measure sits inside another one, and the likely cause in its DAX, with a fix.
+  Timings now include the filters that apply to the visual.
+- **Ready for Copilot?** `check_report(action='copilot')` finds missing descriptions, descriptions longer than the 200
+  characters Copilot reads, unclear or repeated names, visible key columns, dates stored as text and unlinked tables.
+- **Works better while Power BI is closed:** `describe_model` reads tables, columns, measures and relationships from the
+  saved files, and errors say what is still possible without Power BI.
+- Undo points say what the edit did, for example "visual delete: 'Sales by product' on Overview".
+- `check_report(action='data')` and `filter(action='list')` show the condition of each filter, such as
+  `Sales[Region] IN {"West"}`. A hidden filter is a common reason for a number that looks wrong.
+- `auto_layout` puts a few cards and slicers in one row instead of stretching them, and really keeps to the 8 px grid.
+- `visual(action='add')` takes `alt_text` and says where the visual went; fields are listed the way they are typed.
+- Fixed: a hover picture cut off tooltip pages that reach outside the visual, and hidden pages were not found by name.
+- `tests/evals`: everyday requests for an AI, to see where it gets errors or wastes steps.
 
 ## New in 1.6.1
 
@@ -311,10 +330,11 @@ A wrong or missing argument returns `[BAD_ARGUMENTS]` with what that action take
   stops moving is named. A minimized Desktop, or one without the bridge, is captured from its window instead.
   Also GIF recording, hover, click and slicer clicks.
 - `check_report` review: layout, text contrast (WCAG AA), font and colour consistency, grid alignment, saved slicer
-  selections, alt text, R/Python visuals, measure descriptions and number formats. `auto_layout` templates on an 8 px grid; mobile layout.
+  selections, alt text, R/Python visuals, measure descriptions and number formats. `action='copilot'` checks the
+  model's names and descriptions for AI. `auto_layout` templates on an 8 px grid; mobile layout.
 
 **Speed and animations**
-- `performance_audit`: every visual's query time (cold and warm), model weight (biggest and highest-cardinality
+- `performance_audit`: every visual's query time (cold and warm) and why the slowest ones are slow, model weight (biggest and highest-cardinality
   columns, unused columns, auto date tables, two-way filters) and page weight.
 - Animation check (`animation_visuals=[...]`): loading vs animation, length, smoothness, freezes, animations that play
   twice, flickers, whether it ends the same each time, idle CPU, and a slicer test (animates to the new data; the

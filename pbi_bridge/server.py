@@ -35,7 +35,8 @@ Workflow:
 - Start with status(). It lists open reports and connects to one automatically if only one is open.
 - MODEL work is LIVE on the open report (changes appear in Desktop at once): measure, table, power_query,
   relationship, role, model; check DAX with dax(action='validate') or run_dax_query before calling it done.
-  New import tables and Power Query changes need desktop(action='refresh').
+  New import tables and Power Query changes need desktop(action='refresh'). They are not in the file until the report
+  is saved: desktop(action='save'), or tell the user to press Ctrl+S (edit_report saves too).
 - REPORT work (page, visual, format_visual, filter, theme) edits the .pbip project files:
   1) project(action='set', pbip_path=...) once (project(action='find') searches for it),
   2) plan the whole change, then apply it in ONE edit_report(steps=[{'tool': 'visual', 'action': 'add',
@@ -52,7 +53,8 @@ Workflow:
 - Checking the result: screenshot (a page, by default, waits until visuals stop animating), interact (click slicers,
   hover tooltips), check_report (review; action='data' checks every visual shows the right numbers and compares
   the screen with the model), performance_audit (slow visuals, model weight; animation_visuals for a full animation
-  check). Before calling report work done, run check_report(action='data').
+  check). Before calling report work done, run check_report(action='data'): it needs the report open. If it cannot be
+  opened, use check_report(action='review') and tell the user that the numbers are unchecked.
 - Wrong numbers or an empty visual? check_report(action='data') says why; filter(action='saved_state') shows slicer
   selections saved in the files.
 - Errors start with a code such as [NOT_CONNECTED] or [REPORT_OPEN] and say the next step. doctor() checks the setup.
@@ -322,7 +324,7 @@ def _live_finish(p: rpt.ReportProject, live: dict, files_ok: bool, reopen: bool 
         return {"reopened": True, "why": live["why"], "opened": r.get("opened")}
     if not files_ok:
         return {"reloaded": False, "note": "The report files have problems (see problems), so Desktop was NOT reloaded "
-                "and still shows the previous version. Fix them, or undo with backup(action='rollback')."}
+                "and still shows the previous version. Fix them, or undo with backup(action='undo')."}
     ref = _ref(inst)
     try:
         r = desktop.reload_files(ref, model=False)
@@ -485,8 +487,37 @@ def set_project(pbip_path: str) -> dict:
 @mcp.tool()
 def describe_model(table: Optional[str] = None, include_expressions: bool = True) -> dict:
     """Tables, columns, measures (with DAX), relationships, Power Query, roles and parameters of the live model.
-    Pass table to describe one table only; include_expressions=False for a short overview of big models."""
+    Pass table to describe one table only; include_expressions=False for a short overview of big models.
+    With no report open, the project's saved files are read instead: tables, columns, measures, relationships."""
+    p = S.project
+    if S.conn is None and p is not None and p.model_dir and not any(i["port"] for i in desktop.list_instances()):
+        return _describe_files(p, include_expressions, table)
     return tom.describe(_conn(), include_expressions, table)
+
+
+def _describe_files(p: rpt.ReportProject, include_expressions: bool, table: Optional[str]) -> dict:
+    """tom.describe for a report that is not open, as far as the files are read. What is left out is said."""
+    from .quality import file_measures
+    measures = {(m["table"], m["name"]): m for m in file_measures(p.model_dir)}
+    tables = []
+    for t, fields in rpt.read_model_fields(p.model_dir).items():
+        if table and t.lower() != table.lower():
+            continue
+        cols, ms = [], []
+        for n, f in fields.items():
+            hidden = {"hidden": True} if f.get("hidden") else {}
+            if f["kind"] == "column":
+                cols.append({"name": n, "dataType": f["dataType"], "type": "Calculated" if f.get("calculated") else "Data", **hidden})
+            else:
+                m = measures.get((t, n), {})
+                ms.append({"name": n, **({"expression": m["expression"]} if include_expressions and m else {}),
+                           **({"hidden": True} if m.get("hidden") else {})})
+        tables.append({"name": t, "columns": cols, "measures": ms})
+    rels = [r for r in rpt.read_model_relationships(p.model_dir)
+            if not table or table.lower() in (str(r.get("fromTable")).lower(), str(r.get("toTable")).lower())]
+    return {"source": "files", "note": "The report is not open: this is the model as last saved. Not read from the "
+            "files: roles, hierarchies, Power Query, parameters, number formats, calculated column DAX. Open the "
+            "report for those.", "tables": tables, "relationships": rels}
 
 
 @mcp.tool()
@@ -510,7 +541,8 @@ def validate_dax(expression: str, kind: str = "measure", table: Optional[str] = 
     dax = f'EVALUATE ROW("Result", {expression})' if kind == "measure" else f"EVALUATE TOPN(10, {expression})"
     try:
         r = _conn().query(dax, max_rows=10)
-        return {"valid": True, "sample": r["rows"], "columns": r["columns"], "ms": r["ms"]}
+        return {"valid": True, "sample": r["rows"], **({"sampleIs": "the value over all data, without any filter"} if kind == "measure" else {}),
+                "columns": r["columns"], "ms": r["ms"]}
     except tom.ModelError as e:
         return {"valid": False, "error": str(e)}
 
@@ -1077,7 +1109,8 @@ def make_drillthrough_page(page: str, fields: list[str], keep_filters: Optional[
                            width: Optional[int] = None, height: Optional[int] = None) -> dict:
     """Detail page opened by right-clicking a data point > Drill through, filtered to that value: a new page, or an
     existing one turned into one. fields=['Table[Column]']. keep_filters: the other filters of the source page
-    come along (default: yes, or as the page has it). Adds a back button unless the page has one."""
+    come along (default: yes, or as the page has it). Adds a back button unless the page has one (40x40; at 16,16
+    on a new page: put a heading beside it, from x=64)."""
     pp = _project()
     exprs = pp.binding_fields(fields, _resolver(pp))
     if not exprs:
@@ -1092,6 +1125,8 @@ def make_drillthrough_page(page: str, fields: list[str], keep_filters: Optional[
     out: dict = {"page": pid, "displayName": p._page_display(pid), "type": "Drillthrough"}
     if back_button and p.back_button(pid) is None:
         out["backButton"] = p.add_back_button(pid)
+        pos = rpt.read_json(p.back_button(pid))["position"]
+        out["backButtonPosition"] = {k: pos[k] for k in ("x", "y", "width", "height")}
     out["reachedFrom"] = _shows_field(p, exprs, pid)[:20]
     if not out["reachedFrom"]:
         out["warning"] = "No visual on another page shows these columns yet, so nobody can drill through to this page."
@@ -1140,12 +1175,16 @@ def reorder_pages(pages: list[str], active_page: Optional[str] = None) -> dict:
 @mcp.tool()
 def add_visual(page: str, visual_type: str, fields: dict[str, Any], title: Optional[str] = None,
                x: Optional[float] = None, y: Optional[float] = None, width: float = 400, height: float = 300,
-               sort_by: Optional[str] = None, sort_descending: bool = True, slicer_mode: Optional[str] = None) -> dict:
+               sort_by: Optional[str] = None, sort_descending: bool = True, slicer_mode: Optional[str] = None,
+               alt_text: Optional[str] = None) -> dict:
     """Add a visual. fields maps field wells to fields, e.g. clusteredColumnChart {"Category": ["Product[Category]"],
     "Y": ["Sales[Total Sales]"]}; lineChart also "Series"; card/tableEx {"Values": [...]}; pivotTable (matrix) "Rows",
     "Columns", "Values"; slicer {"Values": ["Date[Year]"]} with slicer_mode Dropdown | Basic | Between.
     Numeric columns in value wells are summed; write 'Avg(Table[Col])' etc. for another aggregation.
-    No x/y: placed in free space (page 1280x720 by default). All types and wells: visual(action='types')."""
+    A bar chart is clusteredBarChart. alt_text: what it shows, for screen readers.
+    No x/y: placed in free space (page 1280x720 by default); on a full page it is made smaller, or put on top with a
+    warning: then tidy with page(action='auto_layout'). All types and wells: visual(action='types')."""
+    _check_alt_text(alt_text)
     pp = _project()
     pp.resolve_page(page)
     pp.build_query_state(pp.check_visual_type(visual_type), fields or {}, _resolver(pp))
@@ -1155,7 +1194,10 @@ def add_visual(page: str, visual_type: str, fields: dict[str, Any], title: Optio
     b = p.backup(f"add-{visual_type}")
     vid, warnings = p.add_visual(page, visual_type, fields, _resolver(p), x, y, width, height, title, sort_by,
                                  sort_descending, slicer_mode)
-    return _after_edit(p, b, {"visual": vid, "warnings": warnings})
+    if alt_text:
+        p.format_visual(page, vid, alt_text=alt_text)
+    pos = p.get_visual_json(page, vid)["position"]
+    return _after_edit(p, b, {"visual": vid, "position": {k: round(pos[k]) for k in ("x", "y", "width", "height")}, "warnings": warnings})
 
 
 @mcp.tool()
@@ -1185,7 +1227,7 @@ def set_visual_fields(page: str, visual: str, fields: dict[str, Any], replace: b
 
 @mcp.tool()
 def remove_visual_field(page: str, visual: str, field: str) -> dict:
-    """Remove a field from a visual. field = its queryRef as shown by list_visuals (e.g. 'Sales.Total Sales')."""
+    """Remove a field from a visual. field = as shown by list_visuals (e.g. 'Sales[Total Sales]')."""
     _project()._visual_path(_project().resolve_page(page), visual)
     p = _editable()
     b = p.backup("remove-field")
@@ -1219,11 +1261,11 @@ def format_visual(page: str, visual: str, title: Optional[str] = None, show_titl
                   data_color: Optional[str] = None, data_labels: Optional[bool] = None,
                   legend: Optional[str] = None, alt_text: Optional[str] = None,
                   tooltip_page: Optional[str] = None) -> dict:
-    """Format a visual. Colours are hex ('#1F77B4'). legend: 'Top' | 'Bottom' | 'Left' | 'Right' | 'TopCenter' | 'off'.
+    """Format a visual (visual = its name or title). Colours are hex ('#1F77B4'). legend: 'Top' | 'Bottom' | 'Left' | 'Right' | 'TopCenter' | 'off'.
     alt_text: what the visual shows, for screen readers (at most 250 characters, '' removes it).
     tooltip_page: tooltip page to show on hover (made with page(action='tooltip')); '' = Power BI's own tooltip."""
-    if alt_text is not None and len(alt_text.strip()) > 250:
-        raise ValueError(f"INVALID_ARGUMENT: alt_text has {len(alt_text.strip())} characters; Power BI allows 250.")
+    _check_alt_text(alt_text)
+    given = [k for k, v in list(locals().items()) if v is not None and k not in ("page", "visual", "tooltip_page")]
     for what, c in (("title_color", title_color), ("background_color", background_color),
                     ("border_color", border_color), ("data_color", data_color)):
         if c:
@@ -1231,11 +1273,16 @@ def format_visual(page: str, visual: str, title: Optional[str] = None, show_titl
     _project()._visual_path(_project().resolve_page(page), visual)
     p = _editable()
     b = p.backup("format-visual")
-    res = p.format_visual(page, visual, title, show_title, title_font_size, background_color, border_color,
-                          data_color, data_labels, legend, title_color, alt_text)
+    p.format_visual(page, visual, title, show_title, title_font_size, background_color, border_color,
+                    data_color, data_labels, legend, title_color, alt_text)
     note = p.set_tooltip_page(page, visual, tooltip_page) if tooltip_page is not None else None
-    return _after_edit(p, b, {"formatting": res, **({"tooltipPage": tooltip_page or "none"} if tooltip_page is not None else {}),
+    return _after_edit(p, b, {"formatted": given, **({"tooltipPage": tooltip_page or "none"} if tooltip_page is not None else {}),
                               **({"warning": note} if note else {})})
+
+
+def _check_alt_text(text: Optional[str]) -> None:
+    if text is not None and len(text.strip()) > 250:
+        raise ValueError(f"INVALID_ARGUMENT: alt_text has {len(text.strip())} characters; Power BI allows 250.")
 
 
 @mcp.tool()
@@ -1261,7 +1308,8 @@ def delete_visual(page: str, visual: str) -> dict:
 
 @mcp.tool()
 def auto_layout(page: str, columns: int = 2, header_height: int = 0, template: Optional[str] = None) -> dict:
-    """Tidy a page on an 8 px grid: headings, slicers, cards/KPIs, then other visuals. template: 'dashboard'
+    """Tidy a page on an 8 px grid: headings, slicers, cards/KPIs (a few of both share a row), then the other visuals,
+    `columns` per row. template: 'dashboard'
     (slicer bar, KPI row, charts 2 per row, tables at the bottom) or 'focus' (KPIs/slicers in a left column, one
     large main chart)."""
     _project().resolve_page(page)
@@ -1284,7 +1332,8 @@ def add_filter(scope: str, field: str, values: Optional[list] = None, exclude: b
                operator: Optional[str] = None, value: Any = None, page: Optional[str] = None,
                visual: Optional[str] = None) -> dict:
     """Add a filter on a column. scope: report | page | visual (give page, and visual for visual scope).
-    Basic: values=['West','East'] (exclude=True for NOT IN). Advanced: operator '>' '>=' '<' '<=' '=' with value."""
+    Basic: values=['West','East'] (exclude=True for NOT IN). Advanced: operator '>' '>=' '<' '<=' '=' with value.
+    It comes on top of filters that are already there: remove an old one on the same column to replace it."""
     # checked first: a wrong field, scope or value changes nothing and doesn't touch Desktop
     flt, target, info = _project().make_filter(scope, field, _resolver(_project()), values, exclude, operator,
                                                value, page, visual)
@@ -1292,7 +1341,15 @@ def add_filter(scope: str, field: str, values: Optional[list] = None, exclude: b
     p = _editable()
     b = p.backup("add-filter")
     fid = p.write_filter(flt, target)
-    return _after_edit(p, b, {"filter": fid, **({"warnings": warnings} if warnings else {})})
+    from .datacheck import filter_dax
+    out: dict = {"filter": fid}
+    try:
+        out["applied"] = " and ".join(text for text, _dax in filter_dax(flt["filter"]))
+    except Exception:   # noqa: BLE001  a condition that cannot be put in words
+        pass
+    if desktop.IS_WIN and S.conn is None:
+        out["note"] = "The values were not checked against the data (no report is open)."
+    return _after_edit(p, b, {**out, **({"warnings": warnings} if warnings else {})})
 
 
 def _dax_literal(v: Any) -> Optional[str]:
@@ -1331,8 +1388,18 @@ def _filter_value_warnings(info: dict) -> list[str]:
 
 @mcp.tool()
 def list_filters(scope: str, page: Optional[str] = None, visual: Optional[str] = None) -> list[dict]:
-    """Filters at report, page or visual scope."""
-    return _project().list_filters(scope, page, visual)
+    """Filters at report, page or visual scope, with their condition ('applied')."""
+    from .datacheck import filter_dax
+    p = _project()
+    out = p.list_filters(scope, page, visual)
+    full = {f.get("name"): f for f in rpt.read_json(p._filter_target(scope, page, visual)).get("filterConfig", {}).get("filters", [])}
+    for f in out:
+        if f["active"]:
+            try:
+                f["applied"] = " and ".join(text for text, _dax in filter_dax(full[f["name"]]["filter"]))
+            except Exception:   # noqa: BLE001
+                f["applied"] = "a condition that only Power BI shows"
+    return out
 
 
 @mcp.tool()

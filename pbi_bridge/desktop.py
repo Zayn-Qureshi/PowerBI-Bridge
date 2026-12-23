@@ -1386,6 +1386,9 @@ def _find_page_tab(rv, want: str, place: Optional[tuple[int, int]]) -> tuple[Any
     """(the tab of the page, all page tabs). By name; by position when no tab or several have that name."""
     tabs = _page_tabs(rv) or _page_tabs(rv, ("ListItem", "Button"))
     named = [t for t in tabs if plain(t.element_info.name) == want]
+    if not named:   # a hidden page (tooltip, drillthrough) has a word before its name: "Hidden Region details"
+        named = [t for t in tabs if plain(t.element_info.name).endswith(" " + want)]
+        named = named if len(named) == 1 else []
     if len(named) == 1:
         _TAB_CACHE[(rv_window(rv), want)] = named[0]
         return named[0], tabs
@@ -1575,21 +1578,25 @@ def window_rect(hwnd: int) -> tuple[int, int, int, int]:
     return rect.left, rect.top, rect.right, rect.bottom
 
 
-def changed_boxes(area, before_pair, after, threshold: int = 28, cell: int = 4) -> list[tuple[int, int, int, int]]:
+def changed_boxes(area, before_pair, after, threshold: int = 28, cell: int = 4,
+                  thin: bool = False) -> list[tuple[int, int, int, int]]:
     """Screen boxes of what appeared between before_pair (two frames taken a moment apart, BEFORE an action) and
-    after, one box per separate region; pixels that were already changing on their own (animations) are left out."""
-    from PIL import ImageChops, ImageFilter
+    after, one box per separate region; pixels that were already changing on their own (animations) are left out. thin: keep lines one
+    pixel wide, such as the outline of a tooltip."""
+    from PIL import Image, ImageChops, ImageFilter
     b1, b2 = (x.convert("L") for x in before_pair)
     a = after.convert("L")
     if not (b1.size == b2.size == a.size):
         return []
     cut = (lambda v: 255 if v > threshold else 0)
     moving = ImageChops.difference(b1, b2).point(cut).filter(ImageFilter.MaxFilter(15))
-    new = ImageChops.subtract(ImageChops.difference(b2, a).point(cut), moving).filter(ImageFilter.MinFilter(3))
+    new = ImageChops.subtract(ImageChops.difference(b2, a).point(cut), moving)
+    if not thin:
+        new = new.filter(ImageFilter.MinFilter(3))
     if not new.getbbox():
         return []
     w, h = max(1, new.width // cell), max(1, new.height // cell)
-    small = new.resize((w, h)).point(lambda v: 255 if v > 0 else 0)
+    small = new.resize((w, h), Image.Resampling.BOX).point(lambda v: 255 if v > 0 else 0)
     px, seen, boxes = small.load(), set(), []
     for y0 in range(h):
         for x0 in range(w):
@@ -1607,6 +1614,19 @@ def changed_boxes(area, before_pair, after, threshold: int = 28, cell: int = 4) 
             boxes.append((area[0] + box[0] * cell, area[1] + box[1] * cell,
                           area[0] + (box[2] + 1) * cell, area[1] + (box[3] + 1) * cell))
     return boxes
+
+
+def tooltip_box(area, visual, before_pair, after) -> list[int]:
+    """The visual's box, grown by what a hover made appear on it. A tooltip page is mostly empty and can be larger
+    than the visual: its outline touches the visual and leads to the rest."""
+    box, left = list(visual), changed_boxes(area, before_pair, after, thin=True)
+    while True:
+        near = [c for c in left if c[0] <= box[2] + 8 and c[2] >= box[0] - 8 and c[1] <= box[3] + 8 and c[3] >= box[1] - 8]
+        if not near:
+            return box
+        left = [c for c in left if c not in near]
+        for c in near:
+            box = [min(box[0], c[0]), min(box[1], c[1]), max(box[2], c[2]), max(box[3], c[3])]
 
 
 def screenshot_region(bbox, hwnd: int, max_width: int = 1600, stable: bool = True, timeout: float = 8.0) -> tuple[bytes, bool]:

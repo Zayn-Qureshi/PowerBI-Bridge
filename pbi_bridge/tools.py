@@ -75,7 +75,7 @@ GROUPS: dict[str, tuple[str, dict[str, str], Optional[str]]] = {
                        "scaffold": "scaffold_custom_visual"}, None),
     "check_report": ("Check the report. Run action='data' before calling report work done.",
                      {"review": "review_report", "data": "check_data", "layout": "check_layout",
-                      "validate": "validate_report",
+                      "validate": "validate_report", "copilot": "check_copilot",
                       "image_measures": "lint_image_measures"}, "review"),
 }
 # shown as they are
@@ -89,7 +89,7 @@ READ_ONLY = {
     "assert_dax", "profile_query", "measure_dependencies", "profile_measures", "profile_table", "get_power_query",
     "suggest_relationships", "test_role", "list_model_snapshots", "list_pages", "list_visuals", "visual_types",
     "get_visual_json", "list_filters", "list_saved_state", "list_timeline", "list_backups", "diff_report",
-    "list_custom_visuals", "review_report", "check_data", "check_layout", "validate_report", "lint_image_measures"}
+    "list_custom_visuals", "review_report", "check_data", "check_layout", "check_copilot", "validate_report", "lint_image_measures"}
 SAFE_NOTE = ("on: the AI can look at and check reports but not change, save or refresh them. The user turns it off in "
              "the PowerBI-Bridge window > Overview > Safe mode.")
 
@@ -208,7 +208,12 @@ def _make(tool: str, summary: str, actions: dict[str, str], default: Optional[st
                 + (f" needs {missing}" if missing else "") + (" and" if wrong and missing else "")
                 + (f" does not take {wrong}" if wrong else "")
                 + f". It takes: {need + opt}.")
-        return ORIGINALS[actions[action]](**given)
+        from .report import ABOUT
+        about = ABOUT.set([(tool, action, given)] if tool != "backup" else None)
+        try:
+            return ORIGINALS[actions[action]](**given)
+        finally:
+            ABOUT.reset(about)
 
     dispatch.__name__ = tool
     dispatch.__signature__ = inspect.Signature(order)

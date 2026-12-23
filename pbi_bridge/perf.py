@@ -8,82 +8,82 @@ from typing import Any, Optional
 
 from . import desktop
 from . import report as rpt
-from . import tom
+from . import slow, tom
 from .report import read_json
 from .server import S, _conn, _project, mcp
 
-AGG_DAX = {0: "SUM", 1: "AVERAGE", 2: "COUNTA", 3: "MIN", 4: "MAX", 5: "COUNT", 6: "MEDIAN", 7: "STDEV.P", 8: "VAR.P"}
 LIGHT_TYPES = {"textbox", "shape", "basicShape", "image", "actionButton"}
 
 
 # ================================================================ visual queries
 
-def _ref(expr: dict) -> Optional[tuple[str, str]]:
-    src = expr.get("Expression", {}).get("SourceRef", {})
-    ent = src.get("Entity") or src.get("Source")
-    prop = expr.get("Property")
-    return (ent, prop) if ent and prop else None
-
-
-def visual_dax(visual: dict) -> Optional[str]:
-    """An equivalent DAX query for a visual's fields (filters on the visual itself are not applied)."""
-    qs = visual.get("visual", {}).get("query", {}).get("queryState", {})
-    groups, values = [], []
-    for role, st in qs.items():
-        for pr in st.get("projections", []):
-            f = pr.get("field", {})
-            if "Measure" in f:
-                r = _ref(f["Measure"])
-                if r:
-                    values.append(f"{tom.q(r[0])}{tom.b(r[1])}")
-            elif "Aggregation" in f:
-                inner = f["Aggregation"].get("Expression", {}).get("Column", {})
-                r = _ref(inner)
-                if r:
-                    fn = AGG_DAX.get(f["Aggregation"].get("Function", 0), "SUM")
-                    values.append(f"{fn}({tom.q(r[0])}{tom.b(r[1])})")
-            elif "Column" in f:
-                r = _ref(f["Column"])
-                if r:
-                    col = f"{tom.q(r[0])}{tom.b(r[1])}"
-                    if col not in groups:
-                        groups.append(col)
-    if not groups and not values:
-        return None
-    named = [f'"v{i}", {v}' for i, v in enumerate(values)]
-    if groups:
-        return "EVALUATE SUMMARIZECOLUMNS(" + ", ".join(groups + named) + ")"
-    return "EVALUATE ROW(" + ", ".join(named) + ")"
-
-
 def _time_visuals(p: rpt.ReportProject, page_ids: list[str]) -> list[dict]:
+    """The query of every visual, with the filters that apply to it, timed cold and warm; slowest first. '_query' is
+    for _why_slow."""
+    from .datacheck import SLICERS, _fields, _filters_of, page_filters, visual_query
     c = _conn()
-    out = []
+    out: list[dict] = []
     jobs = []
     for pid in page_ids:
-        for vf in sorted((p.pages_dir / pid / "visuals").glob("*/visual.json")):
-            d = read_json(vf)
-            v = d.get("visual", {})
-            if v.get("visualType") in LIGHT_TYPES:
+        docs, shared, slicers, skipped, skipped_s, _page = page_filters(p, pid)
+        for d in docs:
+            vtype = d.get("visual", {}).get("visualType")
+            if vtype in LIGHT_TYPES:
                 continue
-            dax = visual_dax(d)
+            fields, own, missed = _fields(d), [], []
+            _filters_of(d, "visual", own, missed)
+            used = shared + own + (slicers if vtype not in SLICERS else [])
+            missed = skipped + missed + (skipped_s if vtype not in SLICERS else [])
+            dax = visual_query(fields, [x for _w, x in used])
             if dax:
-                jobs.append((p._page_display(pid), rpt._visual_title(d) or v.get("visualType") or d.get("name"),
-                             d.get("name"), v.get("visualType"), dax))
+                jobs.append(({"page": p._page_display(pid), "visual": rpt._visual_title(d) or vtype or d.get("name"),
+                              "name": d.get("name"), "type": vtype, **({"filtersNotApplied": missed} if missed else {})},
+                             dax, (fields, used)))
     if not jobs:
         return out
     tom.clear_cache(c)
-    for page, title, name, vtype, dax in jobs:   # cold: first run after the cache was cleared
-        item = {"page": page, "visual": title, "name": name, "type": vtype}
+    for item, dax, query in jobs:   # cold: first run after the cache was cleared
         try:
             r1 = c.query(dax, max_rows=1)
             r2 = c.query(dax, max_rows=1)
-            item.update({"coldMs": r1["ms"], "warmMs": r2["ms"], "rows": r1["rowCount"]})
+            item.update({"coldMs": r1["ms"], "warmMs": r2["ms"], "rows": r1["rowCount"], "_query": query})
         except Exception as e:
             item["error"] = str(e)[:200]
         out.append(item)
     out.sort(key=lambda x: -(x.get("coldMs") or 0))
     return out
+
+
+def _why_slow(timings: list[dict], seconds: float = 60) -> None:
+    """Adds 'slow' (what costs the time, and the fix) to the slowest visuals: their queries are taken apart and timed,
+    for at most about `seconds` in all."""
+    slowest = [t for t in timings if (t.get("coldMs") or 0) >= slow.SLOW_MS][:3]
+    if not slowest:
+        return
+    c = _conn()
+    measures = {str(m["name"]).lower(): m for m in tom.measure_info(c)}
+    counts: dict[str, int] = {}
+    tables = {t["name"].lower(): t["name"] for t in tom.describe(c, include_expressions=False)["tables"]}
+
+    def rows_of(table: str) -> int:
+        if table not in counts:
+            try:
+                counts[table] = int(c.query(f'EVALUATE ROW("n", COUNTROWS({tom.q(tables[table])}))')["rows"][0][0] or 0)
+            except Exception:   # noqa: BLE001  not a table (a function, a variable), or one that fails
+                counts[table] = 0
+        return counts[table]
+
+    until = time.time() + seconds
+    for t in slowest:
+        fields, used = t["_query"]
+        try:
+            r = slow.explain(c, fields, [dax for _w, dax in used], measures, rows_of, until)
+        except Exception as e:   # noqa: BLE001
+            r = {"why": [f"could not be taken apart: {str(e)[:200]}"], "fix": []}
+        if r:
+            t["slow"] = {**r, "filters": [w for w, _dax in used]}
+        else:
+            t["note"] = "fast when it was timed again"
 
 
 # ================================================================ model weight
@@ -622,7 +622,7 @@ def lint_animation(folder: str | Path) -> list[dict]:
 def performance_audit(page: Optional[str] = None, visual_queries: bool = True, model: bool = True,
                       animation_visuals: Optional[list[str]] = None, animation_slicer_test: bool = True) -> dict:
     """Why a report is slow or heavy, ranked, each with a fix: every visual's query time (cold and warm;
-    report open), model weight (big/high-cardinality and unused columns, auto date tables, two-way filters,
+    report open), and for the slowest three which value, measure and DAX pattern costs the time; model weight (big/high-cardinality and unused columns, auto date tables, two-way filters,
     calculated columns that could be measures, large SVG measures), page weight (visual count, custom visuals,
     large images).
     animation_visuals=['Region Map 3D', ...] (needs page; report open): replays the page twice and reports loading,
@@ -640,11 +640,25 @@ def performance_audit(page: Optional[str] = None, visual_queries: bool = True, m
         try:
             timings = _time_visuals(p, page_ids)
             out["visualQueries"] = timings
+            try:
+                _why_slow(timings)
+            except Exception as e:   # noqa: BLE001  the timings stay useful without the reasons
+                out["whySlow"] = f"skipped: {str(e)[:200]}"
             for t in timings:
-                if (t.get("coldMs") or 0) > 1000:
+                t.pop("_query", None)
+            for t in timings:
+                s = t.get("slow")
+                if s and s.get("why"):
+                    findings.append({"area": "visual", "severity": "warn" if s.get("fullMs", 0) > 1000 else "info",
+                                     "issue": f"{t['page']} / {t['visual']}: its query takes {s.get('fullMs', t['coldMs']):.0f} ms",
+                                     "why": s["why"], "fix": " ".join(dict.fromkeys(s["fix"]))})
+                elif (t.get("coldMs") or 0) > 1000 and "note" not in t:
                     findings.append({"area": "visual", "severity": "warn", "issue": f"{t['page']} / {t['visual']}: query "
                                      f"{t['coldMs']:.0f} ms cold", "fix": "Simplify its measures (profile_measures), reduce "
                                      "fields, or pre-aggregate in the model."})
+            if timings and not any(t.get("slow") or t.get("error") for t in timings):
+                out["note"] = ("Every query is fast. If the page still feels slow, the time goes into drawing: fewer visuals on "
+                               "the page, fewer rows, or a custom visual (animation_visuals checks one).")
                 if (t.get("rows") or 0) > 2000:
                     findings.append({"area": "visual", "severity": "warn", "issue": f"{t['page']} / {t['visual']}: returns "
                                      f"{t['rows']:,} rows", "fix": "Add a filter or Top N; big tables/charts render slowly."})

@@ -649,11 +649,8 @@ def hover_visual(page: str, visual: str, x: float = 0.5, y: float = 0.5) -> Imag
         time.sleep(0.35)
         b2 = desktop._grab(host, hwnd)
         desktop.hover_at(int(l + (r - l) * x), int(t + (b - t) * y))
-        box = [l, t, r, b]
-        for c in desktop.changed_boxes(host, (b1, b2), desktop._grab(host, hwnd)):
-            # the tooltip is drawn at the pointer, so it touches the visual; changes elsewhere are other visuals
-            if c[0] <= r + 8 and c[2] >= l - 8 and c[1] <= b + 8 and c[3] >= t - 8:
-                box = [min(box[0], c[0]), min(box[1], c[1]), max(box[2], c[2]), max(box[3], c[3])]
+        # the tooltip is drawn at the pointer, so it touches the visual; changes elsewhere are other visuals
+        box = desktop.tooltip_box(host, (l, t, r, b), (b1, b2), desktop._grab(host, hwnd))
         m = 16
         png, _ = desktop.screenshot_region((max(host[0], box[0] - m), max(host[1], box[1] - m),
                                             min(host[2], box[2] + m), min(host[3], box[3] + m)), hwnd, 1200,
@@ -1455,6 +1452,23 @@ def review_report(page: Optional[str] = None) -> dict:
     findings.sort(key=lambda f: sev.get(f["severity"], 3))
     return {"errors": sum(f["severity"] == "error" for f in findings), "warnings": sum(f["severity"] == "warn" for f in findings),
             "findings": findings}
+
+
+@mcp.tool()
+def check_copilot() -> dict:
+    """Is the model ready for Copilot and other AI, which only see names and descriptions: missing or too long
+    descriptions, unclear or repeated names, visible key columns, dates stored as text, tables without relationships.
+    Reads the open report's model, else the saved files."""
+    from . import copilot
+    p = S.project
+    if S.conn is None and any(i["port"] for i in desktop.list_instances()):
+        _conn()
+    if S.conn is not None and (p is None or _conn_is(p)):
+        return copilot.check(_conn(), None)
+    p = _project()
+    if not p.model_dir:
+        raise RuntimeError("NOT_FOUND: this project has no semantic model of its own (it uses a published one).")
+    return copilot.check(None, p.model_dir)
 
 
 MOBILE_SCHEMA = "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/visualContainerMobileState/2.3.0/schema.json"
