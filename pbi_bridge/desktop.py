@@ -1579,18 +1579,20 @@ def window_rect(hwnd: int) -> tuple[int, int, int, int]:
 
 
 def changed_boxes(area, before_pair, after, threshold: int = 28, cell: int = 4,
-                  thin: bool = False) -> list[tuple[int, int, int, int]]:
+                  thin: bool = False, since=None) -> list[tuple[int, int, int, int]]:
     """Screen boxes of what appeared between before_pair (two frames taken a moment apart, BEFORE an action) and
-    after, one box per separate region; pixels that were already changing on their own (animations) are left out. thin: keep lines one
-    pixel wide, such as the outline of a tooltip."""
+    after, one box per separate region; pixels that were already changing on their own (animations) are left out.
+    thin: keep lines one pixel wide, such as the outline of a tooltip. since: a later frame to compare after with."""
     from PIL import Image, ImageChops, ImageFilter
     b1, b2 = (x.convert("L") for x in before_pair)
     a = after.convert("L")
     if not (b1.size == b2.size == a.size):
         return []
     cut = (lambda v: 255 if v > threshold else 0)
-    moving = ImageChops.difference(b1, b2).point(cut).filter(ImageFilter.MaxFilter(15))
-    new = ImageChops.subtract(ImageChops.difference(b2, a).point(cut), moving)
+    # everything within 7 pixels of a moving one (the same as MaxFilter(15), which takes seconds on a whole window)
+    moving = ImageChops.difference(b1, b2).point(cut).filter(ImageFilter.BoxBlur(7)).point(lambda v: 255 if v else 0)
+    start = b2 if since is None else since.convert("L")
+    new = ImageChops.subtract(ImageChops.difference(start, a).point(cut), moving)
     if not thin:
         new = new.filter(ImageFilter.MinFilter(3))
     if not new.getbbox():
@@ -1627,6 +1629,54 @@ def tooltip_box(area, visual, before_pair, after) -> list[int]:
         left = [c for c in left if c not in near]
         for c in near:
             box = [min(box[0], c[0]), min(box[1], c[1]), max(box[2], c[2]), max(box[3], c[3])]
+
+
+def tooltip_loading(area, before_pair, frame) -> bool:
+    """True while a tooltip page is still loading: Power BI shows it blurred, without values, so nothing in it has a
+    sharp edge (any finished text has thousands)."""
+    from PIL import ImageChops
+    new = [c for c in changed_boxes(area, before_pair, frame, thin=True) if c[2] - c[0] >= 120 and c[3] - c[1] >= 80]
+    if not new:
+        return False
+    l, t, r, b = max(new, key=lambda c: (c[2] - c[0]) * (c[3] - c[1]))
+    inside = crop_to(frame, area, (l + 24, t + 24, r - 24, b - 24)).convert("L")   # without its outline
+    w, h = inside.size
+    return ImageChops.difference(inside.crop((1, 0, w, h)), inside.crop((0, 0, w - 1, h))).getextrema()[1] < 60
+
+
+def settled_tooltip(grab, area, visual, before_pair, timeout: float = 5.0, interval: float = 0.35, loading: float = 20.0):
+    """(frame, box, complete) once a hover's tooltip is there: a tooltip page fades in, first blurred and without its
+    values. The box is measured on the very frame that is returned. Visuals that never stop moving end the wait at
+    timeout, a tooltip that keeps loading at `loading` seconds (complete is False then)."""
+    start, last, box, quiet = time.time(), None, None, 0
+    while True:
+        frame = grab()
+        now = tooltip_box(area, visual, before_pair, frame)
+        if last is not None:
+            # what still changes, apart from what moved before the hover
+            busy = [c for c in changed_boxes(area, before_pair, frame, since=last)
+                    if c[0] < now[2] and c[2] > now[0] and c[1] < now[3] and c[3] > now[1]]
+            same = all(abs(x - y) <= 8 for x, y in zip(now, box))
+            quiet = quiet + 1 if same and not busy else 0
+        last, box = frame, now
+        waited = time.time() - start
+        if quiet >= 3 or waited > timeout:
+            unfinished = tooltip_loading(area, before_pair, frame)
+            if not unfinished or waited > loading:
+                return frame, box, not unfinished
+        time.sleep(interval)
+
+
+def crop_to(frame, area, box):
+    """The part of frame (a picture of area) that shows box; both in screen coordinates."""
+    return frame.crop((max(0, box[0] - area[0]), max(0, box[1] - area[1]),
+                       min(frame.width, box[2] - area[0]), min(frame.height, box[3] - area[1])))
+
+
+def with_margin(box, page, m: int = 16) -> tuple[int, int, int, int]:
+    """The box with some page around it. The margin ends at the edge of the page; the box itself may go past it."""
+    return (max(min(page[0], box[0]), box[0] - m), max(min(page[1], box[1]), box[1] - m),
+            min(max(page[2], box[2]), box[2] + m), min(max(page[3], box[3]), box[3] + m))
 
 
 def screenshot_region(bbox, hwnd: int, max_width: int = 1600, stable: bool = True, timeout: float = 8.0) -> tuple[bytes, bool]:

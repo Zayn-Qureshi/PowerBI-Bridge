@@ -1474,6 +1474,31 @@ def t_hover_box():
     box = d.tooltip_box((10, 50, 810, 650), visual, (before, before), after)
     assert all(abs(x - y) <= 8 for x, y in zip(box, (110, 170, 711, 550))), box
     assert d.tooltip_box((10, 50, 810, 650), visual, (before, before), before) == list(visual)
+    # a page that ends at x = 500: the tooltip reaches past it and stays whole, the margin does not leave the page
+    page = (30, 60, 500, 640)
+    assert d.with_margin(box, page) == (box[0] - 16, box[1] - 16, box[2], box[3] + 16), d.with_margin(box, page)
+    assert d.with_margin((40, 70, 495, 630), page) == page
+    # it fades in, and its number comes last: the picture waits for both, and is the frame that was measured
+    empty = after.copy()
+    ImageDraw.Draw(empty).rectangle((560, 200, 600, 220), fill="white")
+    frames = [before, Image.blend(before, empty, 0.1), Image.blend(before, empty, 0.5)] + [empty] * 8 + [after] * 9
+    seen = []
+    frame, got, complete = d.settled_tooltip(lambda: seen.append(1) or frames[len(seen) - 1], (10, 50, 810, 650), visual, (before, before), 30, 0)
+    assert complete and frame is after and all(abs(x - y) <= 8 for x, y in zip(got, box)) and len(seen) < len(frames), (got, len(seen))
+    assert d.crop_to(frame, (10, 50, 810, 650), (110, 170, 710, 550)).size == (600, 380)
+    # something that never stops moving: ends at the timeout, with the tooltip in the picture
+    n = [0]
+
+    def restless():
+        n[0] += 1
+        im = after.copy()
+        ImageDraw.Draw(im).rectangle((120, 310 + 40 * (n[0] % 3), 160, 340 + 40 * (n[0] % 3)), fill="black")
+        return im
+    frame, got, complete = d.settled_tooltip(restless, (10, 50, 810, 650), visual, (before, before), 0.3, 0)
+    assert got[2] >= 700 and complete, got
+    # one that never finishes loading is said to be unfinished; no tooltip at all is not
+    assert d.settled_tooltip(lambda: empty, (10, 50, 810, 650), visual, (before, before), 0.1, 0, 0.3)[2] is False
+    assert d.settled_tooltip(lambda: before, (10, 50, 810, 650), visual, (before, before), 0.1, 0, 0.3)[1:] == (list(visual), True)
 
 
 @test("check command: good projects pass, broken files fail, nothing to check is never a pass, nothing is changed")

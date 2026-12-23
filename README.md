@@ -158,7 +158,8 @@ and changes nothing, so it can run on GitHub for every pull request. Copy
   `Sales[Region] IN {"West"}`. A hidden filter is a common reason for a number that looks wrong.
 - `auto_layout` puts a few cards and slicers in one row instead of stretching them, and really keeps to the 8 px grid.
 - `visual(action='add')` takes `alt_text` and says where the visual went; fields are listed the way they are typed.
-- Fixed: a hover picture cut off tooltip pages that reach outside the visual, and hidden pages were not found by name.
+- Fixed: a hover picture cut off tooltip pages that reach outside the visual or the page, or was taken before their
+  values had loaded. Hidden pages are found by name.
 - `tests/evals`: everyday requests for an AI, to see where it gets errors or wastes steps.
 
 ## New in 1.6.1

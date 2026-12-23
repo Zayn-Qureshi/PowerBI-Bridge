@@ -634,7 +634,7 @@ def _slicer_header_names(p: rpt.ReportProject, page: str, visual: str) -> set[st
 
 
 @mcp.tool()
-def hover_visual(page: str, visual: str, x: float = 0.5, y: float = 0.5) -> Image:
+def hover_visual(page: str, visual: str, x: float = 0.5, y: float = 0.5):
     """Hover over a point of a visual (x, y = 0..1 within the visual) and screenshot the visual with its tooltip."""
     p, cv = _canvas_for(page, focus=True, rect_only=True)
     rect, _ = _visual_screen_rect(p, page, visual, cv)
@@ -643,20 +643,22 @@ def hover_visual(page: str, visual: str, x: float = 0.5, y: float = 0.5) -> Imag
     was = desktop.cursor_pos()
     try:
         # the picture is the visual plus its tooltip: what appeared on the page after the hover, leaving out
-        # what moves on its own (animated visuals)
+        # what moves on its own (animated visuals). Looked for in the whole window: near the edge of the page
+        # Power BI draws the tooltip past it
+        window = desktop.window_rect(hwnd)
         desktop.park_cursor(hwnd)
-        b1 = desktop._grab(host, hwnd)
+        b1 = desktop._grab(window, hwnd)
         time.sleep(0.35)
-        b2 = desktop._grab(host, hwnd)
+        b2 = desktop._grab(window, hwnd)
         desktop.hover_at(int(l + (r - l) * x), int(t + (b - t) * y))
         # the tooltip is drawn at the pointer, so it touches the visual; changes elsewhere are other visuals
-        box = desktop.tooltip_box(host, (l, t, r, b), (b1, b2), desktop._grab(host, hwnd))
-        m = 16
-        png, _ = desktop.screenshot_region((max(host[0], box[0] - m), max(host[1], box[1] - m),
-                                            min(host[2], box[2] + m), min(host[3], box[3] + m)), hwnd, 1200,
-                                           stable=False)
+        frame, box, complete = desktop.settled_tooltip(lambda: desktop._grab(window, hwnd), window, (l, t, r, b), (b1, b2))
+        png = desktop._png(desktop.crop_to(frame, window, desktop.with_margin(box, host)), 1200)
     finally:
         desktop.put_cursor(was)
+    if not complete:
+        return ["The tooltip page was still loading, so its values are missing in the picture: hover again.",
+                Image(data=png, format="png")]
     return Image(data=png, format="png")
 
 
