@@ -6,7 +6,6 @@ import re
 from typing import Any, Optional
 
 
-from . import desktop
 from . import report as rpt
 from .report import read_json, write_json
 from .server import S, _project, mcp
@@ -517,7 +516,7 @@ def edit_report(steps: list[dict], reopen: bool = True, screenshot_page: Optiona
         out["mode"] = "reloaded in the open Desktop" if out.get("reloaded") else "closed, edited and reopened"
     elif reopen and screenshot_page:
         out["opened"] = open_report(str(p.pbip))
-    if screenshot_page and (live or reopen) and desktop.is_open(p.name):
+    if screenshot_page and (live or reopen) and _open_instance(p):
         from .extra import screenshot_page as shot
         return [json.dumps(out, default=str), shot(screenshot_page)]
     return out

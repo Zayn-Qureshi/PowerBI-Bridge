@@ -100,7 +100,7 @@ def _conn() -> tom.Connection:
         return S.conn
     if not live:
         raise RuntimeError("No Power BI Desktop report is open. Open one (open_report) and call connect().")
-    raise RuntimeError(f"Several reports are open: {[i['report'] for i in live]}. Call connect(report=...).")
+    raise RuntimeError(f"Several reports are open: {desktop._listed(live)}. Call connect(report=...).")
 
 
 def _pid_of_port(port: Optional[int]) -> Optional[int]:
@@ -126,7 +126,11 @@ def _snapshot(label: str) -> Optional[str]:
             proj = _project()   # finds the project of the connected report when there is exactly one
         except Exception:
             proj = None
-    mine = proj is not None and _conn_is(proj)
+    try:
+        mine = proj is not None and _conn_is(proj)
+    except desktop.DesktopError as e:   # the edit itself is on the connected model either way
+        log.warning("model edit not added to the undo timeline: %s", e)
+        mine = False
     if mine:
         _take_lock(proj)   # model edits count too: two AI apps must not change the same report at once
     pid = _pid_of_port(S.conn.port) if S.conn is not None else None
@@ -153,12 +157,21 @@ def _safe(s: str) -> str:
 def _project() -> rpt.ReportProject:
     if S.project is None:
         if S.conn is not None:
-            hits = _search_projects(S.conn.label)
-            if len(hits) == 1:
-                S.project = rpt.ReportProject(hits[0])
+            hit = _project_file(_conn_inst(), S.conn.label)
+            if hit:
+                S.project = rpt.ReportProject(hit)
                 return S.project
         raise RuntimeError("No project set. Call set_project(path to the .pbip file) or find_projects().")
     return S.project
+
+
+def _project_file(inst: Optional[dict], name: str) -> Optional[str]:
+    """The .pbip of an open report: the file Desktop has open, else the only project with this name."""
+    path = desktop.file_of(inst) if inst else None
+    if path:
+        return path if path.lower().endswith(".pbip") and Path(path).is_file() else None
+    hits = _search_projects(name)
+    return hits[0] if len(hits) == 1 else None
 
 
 def _search_projects(name: Optional[str] = None) -> list[str]:
@@ -231,30 +244,41 @@ def tools_safe_note() -> str:
 
 
 def _open_instance(p: rpt.ReportProject) -> Optional[dict]:
-    """The Desktop window that has this project open, or None. With the Desktop bridge the match is by file path,
-    so a different report that happens to have the same name does not count."""
-    if not desktop.IS_WIN:
-        return None
-    hits = [i for i in desktop.list_instances() if i["report"].lower() == p.name.lower()]
-    if not hits:
-        return None
-    unknown = []
-    for i in hits:
-        st = desktop.app_state(i["pid"]) if desktop.bridge_available(i["pid"]) else None
-        if st is None:
-            unknown.append(i)
-            continue
-        cur = st.get("currentFilePath") or ""
-        try:
-            if cur and Path(cur).resolve() == p.pbip.resolve():
-                return i
-        except OSError:
-            pass
-    return unknown[0] if unknown else None
+    """The Desktop window that has this project open, or None. Goes by file, so another report with the same name
+    does not count; raises when it cannot be told, so nothing is saved or edited on a guess."""
+    return desktop.instance_for(p.pbip)
 
 
-def _ref(inst: dict) -> str:
-    return str(inst["port"]) if inst.get("port") else inst["report"]
+def _open_inst(p: rpt.ReportProject) -> dict:
+    """_open_instance for work that needs the report open."""
+    return desktop.need_instance(p.pbip)
+
+
+def _conn_inst() -> Optional[dict]:
+    """The Desktop window of the current connection."""
+    if S.conn is None or not desktop.IS_WIN:
+        return None
+    return next((i for i in desktop.list_instances() if i["port"] == S.conn.port), None)
+
+
+def _conn_to(p: rpt.ReportProject) -> tom.Connection:
+    """The connection for work on this project's numbers: refused when it is to another open report."""
+    inst = _open_instance(p)
+    if S.conn is None and inst and inst["port"]:
+        S.conn = tom.Connection(inst["port"], inst["report"])
+    c = _conn()
+    if inst and inst["port"] and inst["port"] != c.port:
+        raise RuntimeError(f"WRONG_REPORT: connected to '{c.label}' (port {c.port}), but the project {p.pbip} is open on port {inst['port']}.")
+    return c
+
+
+def _which(report: Optional[str]) -> Optional[str]:
+    """The window a tool call means: the report it names, else the connected one."""
+    inst = None if report else _conn_inst()
+    return _ref(inst) if inst else report
+
+
+_ref = desktop.ref
 
 
 def _conn_for(inst: dict) -> tom.Connection:
@@ -369,13 +393,11 @@ def _conn_is(p: rpt.ReportProject) -> bool:
     """The current connection is to this project's report (not another open report)."""
     if S.conn is None:
         return False
-    try:
-        inst = _open_instance(p)   # matched by file path where Desktop tells it
-    except Exception:
-        inst = None
-    if inst and inst.get("port"):
-        return inst["port"] == S.conn.port
-    return (S.conn.label or "").strip().lower() == p.name.strip().lower()
+    window = _conn_inst()
+    if window is None:   # nothing to look at: the name is all there is
+        return (S.conn.label or "").strip().lower() == p.name.strip().lower()
+    inst = _open_instance(p)
+    return inst is not None and inst["pid"] == window["pid"]
 
 
 def _resolver(p: rpt.ReportProject):
@@ -461,10 +483,11 @@ def connect(report: Optional[str] = None) -> dict:
     S.conn = tom.Connection(inst["port"], inst["report"])
     with S.conn.model() as (db, model):
         n_tables = model.Tables.Count
-    if S.project is None or S.project.name.lower() != inst["report"].lower():
-        hits = _search_projects(inst["report"])
-        if len(hits) == 1:
-            S.project = rpt.ReportProject(hits[0])
+    path = desktop.file_of(inst)
+    if S.project is None or S.project.name.lower() != inst["report"].lower() or (path and not desktop.same_file(path, S.project.pbip)):
+        hit = _project_file(inst, inst["report"])
+        if hit:
+            S.project = rpt.ReportProject(hit)
     return {"connected": inst["report"], "port": inst["port"], "tables": n_tables,
             "project": str(S.project.pbip) if S.project else None}
 
@@ -842,10 +865,11 @@ def open_report(pbip_path: Optional[str] = None) -> dict:
         raise RuntimeError("Give pbip_path or call set_project first.")
     if pbip_path:
         S.project = rpt.ReportProject(pbip_path)
-    name = Path(path).stem
-    already = [i for i in desktop.list_instances() if i["report"].lower() == name.lower() and i["port"]]
-    if already:   # never start a second copy of the same report
-        inst = already[0]
+    try:
+        inst = desktop.instance_for(path)
+    except desktop.StillOpening:
+        inst = None   # open_report waits for that window
+    if inst and inst["port"]:   # never start a second copy of the same report
         note = "already open"
     else:
         inst = desktop.open_report(path)
@@ -856,7 +880,7 @@ def open_report(pbip_path: Optional[str] = None) -> dict:
         _remember_load(inst)
     out = {"opened": inst["report"], "port": inst["port"], "status": note}
     try:
-        popups = desktop.dismiss_popups(inst["report"])
+        popups = desktop.dismiss_popups(_ref(inst))
         extra = desktop.cleanup_instances(close_untitled=True)
         if popups:
             out["dismissed"] = popups
@@ -872,8 +896,9 @@ def close_report(report: Optional[str] = None, save: bool = True, force: bool = 
     """Close a report in Desktop. Saves first by default (a failed save stops the close). save=False refuses
     when there are unsaved changes unless force=True; force=True also ends the process if it doesn't close
     (unsaved changes are lost)."""
-    r = desktop.close_report(report, save_first=save, force=force)
-    if S.conn and (report is None or S.conn.label.lower() == r["closed"].lower()):
+    inst = desktop.find_instance(report)
+    r = desktop.close_report(_ref(inst), save_first=save, force=force)
+    if S.conn and S.conn.port == inst["port"]:
         S.conn = None
     return r
 
@@ -881,7 +906,9 @@ def close_report(report: Optional[str] = None, save: bool = True, force: bool = 
 @mcp.tool()
 def save_report(report: Optional[str] = None) -> dict:
     """Save the open report in Power BI Desktop and confirm the files were written."""
-    r = desktop.save(report, project_dir=str(S.project.pbip.parent) if S.project else None)
+    inst = desktop.find_instance(report)
+    mine = S.project is not None and S.project.name.lower() == inst["report"].lower()   # only used if Desktop does not tell its file
+    r = desktop.save(_ref(inst), project_dir=str(S.project.pbip.parent) if mine else None)
     return {"saved": r["report"], "verified": r.get("verified"), "method": r.get("method"),
             **{k: r[k] for k in ("note", "notSaved") if r.get(k)}}
 
@@ -903,6 +930,7 @@ def refresh_data(report: Optional[str] = None, timeout_seconds: int = 900) -> di
     else:
         c = _conn()
         inst = next((i for i in desktop.list_instances() if i["port"] == c.port), None)
+    window = _ref(inst) if inst else report or c.label
     started = time.time()
     done: dict = {}
     if inst and desktop.was_reloaded(inst["pid"]):
@@ -918,6 +946,7 @@ def refresh_data(report: Optional[str] = None, timeout_seconds: int = 900) -> di
         finally:
             S.project = project or S.project
         c = _conn()
+        window = _which(None) or c.label
         done["reopened"] = "Desktop cannot refresh after an in-place reload, so the report was saved and reopened first"
 
     def through_engine() -> dict:
@@ -947,7 +976,7 @@ def refresh_data(report: Optional[str] = None, timeout_seconds: int = 900) -> di
     clicked = time.time()
     seen_dialog = False
     try:
-        desktop.click_ribbon(report or c.label, ("Refresh",), tab="Home")
+        desktop.click_ribbon(window, ("Refresh",), tab="Home")
     except Exception as e:
         log.warning("Refresh button failed: %s", e)
         return failed
@@ -962,14 +991,14 @@ def refresh_data(report: Optional[str] = None, timeout_seconds: int = 900) -> di
             return {"refreshed": True, **done, "seconds": round(time.time() - started), "lastRefresh": after}
         if not seen_dialog:
             try:
-                seen_dialog = any(not w["main"] for w in desktop.list_windows(report or c.label))
+                seen_dialog = any(not w["main"] for w in desktop.list_windows(window))
             except Exception:
                 seen_dialog = True   # cannot tell: wait as long as asked
             if not seen_dialog and time.time() - clicked > REFRESH_START_S:
                 return failed
-    popups = desktop.dismiss_popups(report or c.label)
+    popups = desktop.dismiss_popups(window)
     try:
-        dialogs = [w for w in desktop.list_windows(report or c.label) if not w["main"] or w.get("notices")]
+        dialogs = [w for w in desktop.list_windows(window) if not w["main"] or w.get("notices")]
     except Exception:
         dialogs = []
     return {"refreshed": False, **done, "dismissed": popups, "waiting": dialogs, "note": "No refresh detected yet. A dialog (credentials or an error) may be waiting in Desktop: take a screenshot."}
@@ -1541,7 +1570,7 @@ def undo_to(point: str) -> dict:
                 try:
                     rr = tom.refresh_model(S.conn, tables=back)
                     if rr.get("ok"):
-                        sv = desktop.save(p.name, project_dir=str(p.pbip.parent))
+                        sv = desktop.save(_ref(_open_inst(p)), project_dir=str(p.pbip.parent))
                         out["refreshed"] = {"tables": back, "saved": bool(sv.get("verified", sv.get("saved")))}
                     else:
                         out["refreshed"] = {"tables": back, "ok": False, "messages": rr.get("messages")}

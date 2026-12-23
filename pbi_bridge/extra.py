@@ -21,16 +21,11 @@ from . import desktop
 from . import report as rpt
 from . import tom
 from .report import lit, read_json, solid, write_json
-from .server import S, _after_edit, _conn, _conn_is, _editable, _project, _snapshot, log, mcp
+from .server import (S, _after_edit, _conn, _conn_is, _editable, _open_inst, _open_instance, _project, _snapshot, _which,
+                     log, mcp)
 
 
 # ================================================================ helpers
-
-def _open_inst(p: Optional[rpt.ReportProject] = None) -> dict:
-    """The Desktop instance showing the current project (or the connected report)."""
-    name = p.name if p else (S.conn.label if S.conn else None)
-    return desktop.find_instance(name)
-
 
 def _page_ids(p: rpt.ReportProject, page: Optional[str]) -> list[str]:
     if page:
@@ -76,8 +71,8 @@ def _canvas_for(page: Optional[str], focus: bool = False, rect_only: bool = Fals
     inst = _open_inst(p)
     pid = p.resolve_page(page) if page else None
     if page:
-        desktop.show_page(p, pid, inst["report"], unfocus=focus)
-    return p, desktop.canvas(inst["report"], focus=focus, rect_only_key=pid if (rect_only and pid) else None)
+        desktop.show_page(p, pid, desktop.ref(inst), unfocus=focus)
+    return p, desktop.canvas(desktop.ref(inst), focus=focus, rect_only_key=pid if (rect_only and pid) else None)
 
 
 def _run(cmd: list[str], cwd: Path, timeout: int = 600) -> subprocess.CompletedProcess:
@@ -103,15 +98,16 @@ def reload_report(save: bool = True, screenshot: bool = True):
     Use after report-file edits, or when Desktop shows stale state."""
     p = _project()
     closed = None
-    if desktop.is_open(p.name):
-        closed = desktop.close_report(p.name, save_first=save, force=True)
+    inst = _open_instance(p)
+    if inst:
+        closed = desktop.close_report(desktop.ref(inst), save_first=save, force=True)
     S.conn = None
     from .server import open_report
     opened = open_report(str(p.pbip))
     info = {"closed": closed, **opened}
     if not screenshot:
         return info
-    cv = desktop.canvas(p.name)
+    cv = desktop.canvas(desktop.ref(_open_inst(p)))
     png, st = desktop.screenshot_canvas(cv, timeout=12)
     if st["stillMoving"]:
         info["stillMoving"] = st["stillMoving"]
@@ -138,7 +134,7 @@ def go_to_page(page: str) -> dict:
     """Show a page in the open report (clicks its tab in Desktop)."""
     p = _project()
     pid = p.resolve_page(page)
-    return {"page": p._page_display(pid), "clicked": desktop.show_page(p, pid, _open_inst(p)["report"])}
+    return {"page": p._page_display(pid), "clicked": desktop.show_page(p, pid, desktop.ref(_open_inst(p)))}
 
 
 @mcp.tool()
@@ -157,10 +153,11 @@ def doctor(windows: bool = False) -> dict:
     if windows:
         rep["windows"] = {}
         for i in inst:
+            key = i["report"] if [x["report"] for x in inst].count(i["report"]) == 1 else f"{i['report']} (port {i['port']})"
             try:
-                rep["windows"][i["report"]] = desktop.list_windows(str(i["port"]) if i["port"] else i["report"])
+                rep["windows"][key] = desktop.list_windows(desktop.ref(i))
             except Exception as e:
-                rep["windows"][i["report"]] = f"could not read: {e}"
+                rep["windows"][key] = f"could not read: {e}"
     return rep
 
 
@@ -261,8 +258,9 @@ def custom_visual_dev_loop(visual_folder: str, page: Optional[str] = None, visua
     if not built["ok"]:
         return built
     p = _project()
-    if desktop.is_open(p.name):
-        desktop.close_report(p.name, save_first=True, force=True)
+    inst = _open_instance(p)
+    if inst:
+        desktop.close_report(desktop.ref(inst), save_first=True, force=True)
         S.conn = None
     b = p.backup("dev-loop")
     installed = _install_pbiviz(p, Path(built["pbiviz"]))
@@ -508,12 +506,12 @@ def _snapshot_page(page: Optional[str], max_width: int, wait: bool):
     if page:
         pid = p.resolve_page(page)
         try:
-            desktop.show_page(p, pid, inst["report"])
+            desktop.show_page(p, pid, desktop.ref(inst))
         except desktop.DesktopError:
             pass   # Desktop also draws a page it does not show, from its id
     else:
         ids = _page_ids(p, None)
-        shown = desktop.shown_page(inst["report"]) if len(ids) > 1 else None
+        shown = desktop.shown_page(desktop.ref(inst)) if len(ids) > 1 else None
         pid = ids[0] if len(ids) == 1 else (p.resolve_page(shown) if shown else None)
     if not pid:
         return None
@@ -549,9 +547,9 @@ def record_gif(seconds: float = 4.0, page: Optional[str] = None, visual: Optiona
         pid = p.resolve_page(page)
         other = next((x for x in pages if x != pid), None)
         if other:
-            desktop.show_page(p, other, _open_inst(p)["report"])
-        desktop.show_page(p, pid, _open_inst(p)["report"])
-        cv = desktop.canvas(p.name, focus=False)
+            desktop.show_page(p, other, desktop.ref(_open_inst(p)))
+        desktop.show_page(p, pid, desktop.ref(_open_inst(p)))
+        cv = desktop.canvas(desktop.ref(_open_inst(p)), focus=False)
     rect = _visual_screen_rect(p, page, visual, cv)[0] if (page and visual) else cv["host"]
     out = p.root / ".bridge_captures" / f"{time.strftime('%Y%m%d-%H%M%S')}.gif"
     return desktop.record_gif(rect, cv["inst"]["hwnd"], out, seconds, fps)
@@ -1655,6 +1653,7 @@ def git_commit_project(message: str, init: bool = True) -> dict:
 def publish_report(report: Optional[str] = None) -> Image:
     """Open Power BI Desktop's Publish dialog for the open report (you then pick the workspace there and sign in
     if asked). Returns a screenshot of the dialog. Nothing is uploaded until you confirm in Desktop."""
-    desktop.click_ribbon(report or (S.conn.label if S.conn else None), ("Publish",), tab="Home")
+    window = _which(report)
+    desktop.click_ribbon(window, ("Publish",), tab="Home")
     time.sleep(3)
-    return Image(data=desktop.screenshot(report), format="png")
+    return Image(data=desktop.screenshot(window), format="png")

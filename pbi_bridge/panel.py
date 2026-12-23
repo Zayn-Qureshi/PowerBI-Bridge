@@ -144,13 +144,14 @@ class Api:
         open_ = []
         for i in desktop.list_instances():
             st = desktop.app_state(i["pid"]) if desktop.bridge_available(i["pid"]) else None
-            path = (st or {}).get("currentFilePath") or ""
+            path = (st or {}).get("currentFilePath") or desktop.file_of(i, 1.0) or ""
             open_.append({"report": i["report"], "port": i["port"], "pid": i["pid"], "file": path,
                           "pbix": path.lower().endswith(".pbix")})
         from .server import _search_projects
-        names = {o["report"].lower() for o in open_}
+        silent = {o["report"].lower() for o in open_ if not o["file"]}   # only a window that does not tell its file goes by name
+        files = [o["file"] for o in open_ if o["file"]]
         projects = [{"path": p, "name": Path(p).stem, "folder": str(Path(p).parent),
-                     "open": Path(p).stem.lower() in names} for p in _search_projects()]
+                     "open": Path(p).stem.lower() in silent or any(desktop.same_file(f, p) for f in files)} for p in _search_projects()]
         return {"open": open_, "projects": projects, "pbix": [o for o in open_ if o["pbix"]],
                 "pbixGuide": desktop.PBIX_GUIDE}
 
@@ -161,9 +162,9 @@ class Api:
         return f"{i['report']} is open (port {i['port']})"
 
     @_safe
-    def close_report(self, name: str):
+    def close_report(self, path: str):
         from . import desktop
-        r = desktop.close_report(name, save_first=True)
+        r = desktop.close_report(desktop.ref(desktop.need_instance(path)), save_first=True)
         return f"{r['closed']} saved and closed"
 
     # ------------------------------------------------------------ backups
@@ -177,7 +178,7 @@ class Api:
     def rollback(self, pbip: str, backup_id: str):
         from . import desktop, report as rpt
         p = rpt.ReportProject(pbip)
-        if desktop.is_open(p.name):
+        if desktop.instance_for(p.pbip):
             raise RuntimeError(f"'{p.name}' is open in Power BI Desktop. Close it first (Reports page), then restore.")
         safety = p.rollback(backup_id)
         return f"Restored. The state before this was saved as backup {safety}."

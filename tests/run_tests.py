@@ -1458,6 +1458,193 @@ def t_copilot(tmp: Path):
     assert before == {x: x.read_bytes() for x in root.rglob("*.tmdl")}
 
 
+@test("reports with the same name: found by file, never guessed; the right one is saved, closed, connected and edited")
+def t_same_name(tmp: Path):
+    import pbi_bridge.server  # noqa: F401
+    from pbi_bridge import desktop as d, errors, server as s
+    from pbi_bridge.panel import Api
+    files = {}
+    for k in "ab":
+        shutil.copytree(Path(__file__).parent / "sample", tmp / "same" / k)
+        files[k] = tmp / "same" / k / "Sample.pbip"
+    win = lambda pid, title="Sample", port=True: {"pid": pid, "port": 7000 + pid if port else None, "report": title,   # noqa: E731
+                                                  "title": title, "hwnd": pid}
+    A, B = win(1), win(2)
+    state = {"open": [A, B], "says": {1: files["a"], 2: files["b"]}, "cmd": {}, "pipes": {1, 2}, "asks": 0, "after": 0}
+    clock, log = {"t": 1000.0}, []
+
+    class Clock:
+        time = staticmethod(lambda: clock["t"])
+
+        @staticmethod
+        def sleep(x):
+            clock["t"] += x
+
+    def app_state(pid, timeout=20):
+        state["asks"] += 1
+        path = state["says"].get(pid)
+        if path is None or state["asks"] <= state["after"]:
+            clock["t"] += min(timeout, 2)
+            return None
+        return {"currentFilePath": str(path), "hasUnsavedChanges": pid in state.get("dirty", ())}
+
+    fakes = [(d, "IS_WIN", True), (d, "time", Clock), (d, "list_instances", lambda: list(state["open"])),
+             (d, "bridge_available", lambda pid: pid in state["pipes"]), (d, "app_state", app_state),
+             (d, "started_with", lambda pid: str(state["cmd"][pid]) if pid in state["cmd"] else None),
+             (s, "_search_projects", lambda name=None: [str(files["a"])])]
+    keep = [(o, n, getattr(o, n)) for o, n, _ in fakes]
+    conn, project = s.S.conn, s.S.project
+
+    def setup(**kw):
+        state.update({"open": [A, B], "says": {1: files["a"], 2: files["b"]}, "cmd": {}, "pipes": {1, 2}, "asks": 0, "after": 0,
+                      "dirty": (), **kw})
+        clock["t"] = 1000.0
+        log.clear()
+
+    def refused(fn, *codes):
+        try:
+            got = fn()
+        except Exception as e:   # noqa: BLE001
+            text = errors.explain(e)
+            assert any(f"[{c}]" in text for c in codes), text
+            return text
+        raise AssertionError(f"not refused: {got}")
+    pa, pb = s.rpt.ReportProject(str(files["a"])), s.rpt.ReportProject(str(files["b"]))
+    try:
+        for o, n, v in fakes:
+            setattr(o, n, v)
+        # by file, in any order; a third copy that is not open is not one of them
+        for order in ([A, B], [B, A]):
+            setup(open=order)
+            assert s._open_instance(pa) is A and s._open_instance(pb) is B and clock["t"] == 1000.0
+        setup(open=[A])
+        assert s._open_instance(pb) is None
+        # Desktop does not answer for a while: asked again. Never: the file it was started with counts, else refused
+        setup(after=3)
+        assert s._open_instance(pb) is B
+        setup(says={}, cmd={2: files["b"]})
+        assert s._open_instance(pb) is B and clock["t"] < 1000 + d.ASK_SECONDS + 5
+        setup(says={})
+        text = refused(lambda: s._open_instance(pb), "WHICH_REPORT")
+        assert "port 7001" in text and "port 7002" in text, text
+        setup(says={}, open=[A])
+        refused(lambda: s._open_instance(pb), "WHICH_REPORT")
+        # saved under another name since it was started: Desktop's own answer wins
+        setup(cmd={1: files["b"]}, open=[A])
+        assert s._open_instance(pb) is None and s._open_instance(pa) is A
+        # a .pbix with the same name is another file
+        setup(says={1: files["a"].with_suffix(".pbix")}, open=[A])
+        assert s._open_instance(pa) is None
+        # older Desktop that never tells its file: works as before with one such report, refused with two; no waiting
+        setup(pipes=set(), open=[A])
+        assert s._open_instance(pa) is A and clock["t"] == 1000.0
+        setup(pipes=set())
+        refused(lambda: s._open_instance(pa), "WHICH_REPORT")
+        # still opening: titled 'Untitled', known from its command line
+        loading = win(3, "Untitled", port=False)
+        setup(open=[A, loading], cmd={3: files["b"]}, pipes={1, 3})
+        refused(lambda: s._open_instance(pb), "STILL_OPENING")
+        assert s._open_instance(pa) is A
+        # by name: refused when two have it, the message tells them apart; the port and the window reference work
+        setup()
+        text = refused(lambda: d.find_instance("sample"), "MULTIPLE_REPORTS")
+        assert str(files["a"]) in text and "port 7002" in text and "port" in text.split("Next step")[1], text
+        refused(lambda: d.find_instance("samp"), "MULTIPLE_REPORTS")
+        assert d.find_instance("7002") is B and d.find_instance(d.ref(A)) is A
+        refused(lambda: d.find_instance("pid:99"), "NOT_CONNECTED")
+        # the connection belongs to one of them
+        s.S.conn = type("C", (), {"port": 7001, "label": "Sample"})()
+        assert s._conn_is(pa) and not s._conn_is(pb) and s._which(None) == "pid:1"
+        # numbers of the project's own report, never of the connected one that shares its name
+        alive, s.tom.port_alive = s.tom.port_alive, lambda port: True
+        try:
+            assert s._conn_to(pa) is s.S.conn
+            refused(lambda: s._conn_to(pb), "WRONG_REPORT")
+        finally:
+            s.tom.port_alive = alive
+        # the project of the open file, not the only one found with that name
+        assert s._project_file(B, "Sample") == str(files["b"])
+        state["says"][2] = files["b"].with_suffix(".pbix")
+        assert s._project_file(B, "Sample") is None
+
+        # closing by port saves and closes that window
+        class Stop(Exception):
+            pass
+
+        def save(report=None, **k):
+            log.append(("save", report))
+            raise Stop
+        real_save, d.save = d.save, save
+        try:
+            setup()
+            for tool in (lambda: s.close_report("7002"), lambda: s.save_report("7002")):
+                try:
+                    tool()
+                except Stop:
+                    pass
+            assert log == [("save", "pid:2")] * 2, log
+            refused(lambda: s.close_report("Sample"), "MULTIPLE_REPORTS")
+            setup(says={})
+            before = {f: f.read_bytes() for f in (tmp / "same").rglob("*") if f.is_file()}
+            s.S.project = pb
+            refused(lambda: call("visual", {"action": "add_textbox", "page": "Overview", "text": "x"}), "WHICH_REPORT")
+            undone = Api().rollback(str(files["b"]), "x")
+            assert not undone["ok"] and "WHICH_REPORT" in undone["error"], undone
+            assert not log and before == {f: f.read_bytes() for f in (tmp / "same").rglob("*") if f.is_file()}
+        finally:
+            d.save = real_save
+        # opening: the window of this file, also when the other one is open already
+        launched = []
+        real = d._launch, d.canvas, d._show_without_focus, d.keep_user_focus
+
+        class NoGuard:
+            hwnd = None
+
+            def __init__(self, *a, **k):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                pass
+
+        def launch(p):
+            launched.append(p)
+            state["open"].append(B)
+        d._launch, d.canvas = launch, lambda r=None, **k: {"visuals": [r]}
+        d._show_without_focus, d.keep_user_focus = (lambda h: None), NoGuard
+        try:
+            setup(open=[A])
+            assert d.open_report(str(files["b"]))["pid"] == 2 and launched == [files["b"]]
+            assert d.open_report(str(files["b"]))["pid"] == 2 and len(launched) == 1   # open already: no second window
+            setup(open=[A], says={1: files["a"]})                                      # the new window does not answer yet
+            assert d.open_report(str(files["b"]))["pid"] == 2
+        finally:
+            d._launch, d.canvas, d._show_without_focus, d.keep_user_focus = real
+        # blank windows are closed; one that is opening a file or holds unsaved work is not
+        real_close, d.close_report = d.close_report, lambda report=None, **k: log.append(report)
+        try:
+            blank, new = win(4, "Untitled"), win(5, "Untitled")
+            setup(open=[A, B, loading, blank, new], says={1: files["a"], 2: files["b"], 4: "", 5: ""}, cmd={3: files["b"]},
+                  pipes={1, 2, 3, 4, 5}, dirty=(5,))
+            r = d.cleanup_instances()
+            assert log == ["pid:4"] and r["duplicates"] == [], (log, r)
+            setup(says={1: files["a"], 2: files["a"]})
+            assert d.cleanup_instances()["duplicates"] == ["sample"]
+        finally:
+            d.close_report = real_close
+        # the control panel shows and closes the right project
+        setup(open=[A])
+        s._search_projects = lambda name=None: [str(files["a"]), str(files["b"])]
+        shown = Api().reports()["data"]
+        assert [x["open"] for x in shown["projects"]] == [True, False], shown
+    finally:
+        for o, n, v in keep:
+            setattr(o, n, v)
+        s.S.conn, s.S.project = conn, project
+
+
 @test("star schema check: good models pass, each fault is named once, a shared outer table is no fault; nothing changed")
 def t_star(tmp: Path):
     import shutil
@@ -2016,6 +2203,7 @@ def main() -> int:
                  lambda: t_lane(tmp, copy), lambda: t_snapshot(tmp), lambda: t_refresh(tmp), lambda: t_json_text(tmp),
                  lambda: t_schema_undo(tmp, copy), lambda: t_backup_ways(tmp), lambda: t_quality(tmp, copy),
                  lambda: t_pages(tmp, copy), lambda: t_hover_box(), lambda: t_ai_findings(tmp), lambda: t_slow(), lambda: t_copilot(tmp), lambda: t_star(tmp), lambda: t_check(tmp),
+                 lambda: t_same_name(tmp),
                  lambda: t_save_complete(tmp), lambda: t_safe(tmp, copy), lambda: t_update(tmp)]
         for t in tests[part - 1::parts]:
             t()

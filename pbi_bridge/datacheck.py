@@ -18,7 +18,7 @@ from . import desktop
 from . import report as rpt
 from . import tom
 from .report import read_json
-from .server import _conn, _open_instance, _project, mcp
+from .server import _conn_to, _open_instance, _project, mcp
 
 AGG = {0: "SUM", 1: "AVERAGE", 2: "COUNTA", 3: "MIN", 4: "MAX", 5: "COUNT", 6: "MEDIAN", 7: "STDEV.P", 8: "VAR.P"}
 NO_DATA_TYPES = {"textbox", "shape", "basicShape", "image", "actionButton", "pageNavigator", "bookmarkNavigator"}
@@ -495,7 +495,7 @@ def _showing_page(p: rpt.ReportProject, cv: dict, page_ids: list[str]) -> Option
 
 
 def _screen_check(p: rpt.ReportProject, pid: str, items: list[dict], inst: dict) -> str:
-    cv = desktop.canvas(inst["report"])
+    cv = desktop.canvas(desktop.ref(inst))
     last = None
     for _ in range(10):   # visuals still loading: wait until what they expose stops changing
         sig = [(v["label"], len(_texts(v["element"]))) for v in cv["visuals"]]
@@ -503,7 +503,7 @@ def _screen_check(p: rpt.ReportProject, pid: str, items: list[dict], inst: dict)
             break
         last = sig
         time.sleep(1.0)
-        cv = desktop.canvas(inst["report"])
+        cv = desktop.canvas(desktop.ref(inst))
     pw, ph = p._page_size(pid)
     for it in items:
         vf = p.pages_dir / pid / "visuals" / it["name"] / "visual.json"
@@ -526,7 +526,7 @@ def check_data(page: Optional[str] = None, screen: bool = True) -> dict:
     selections) and reports errors and empty results with the reason. screen=True (report open) also compares what
     Desktop shows with the model. page: one page; default all pages (screen check on the page Desktop shows)."""
     p = _project()
-    c = _conn()
+    c = _conn_to(p)
     pids = [p.resolve_page(page)] if page else [x for x in p._pages_meta().get("pageOrder", [])
                                                   if (p.pages_dir / x / "page.json").is_file()]
     items: dict[str, list[dict]] = {pid: _query_check(p, pid, c) for pid in pids}
@@ -538,11 +538,11 @@ def check_data(page: Optional[str] = None, screen: bool = True) -> dict:
         else:
             try:
                 if page:
-                    desktop.show_page(p, pids[0], inst["report"])
+                    desktop.show_page(p, pids[0], desktop.ref(inst))
                     time.sleep(1.5)
                     shown = pids[0]
                 else:
-                    shown = _showing_page(p, desktop.canvas(inst["report"]), pids)
+                    shown = _showing_page(p, desktop.canvas(desktop.ref(inst)), pids)
                 if shown:
                     screen_note = "compared with the screen: page " + _screen_check(p, shown, items[shown], inst)
                 else:

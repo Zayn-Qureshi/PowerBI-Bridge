@@ -178,7 +178,7 @@ async function reports(m){
    <tr><td><b>${esc(p.name)}</b><div class="small muted mono">${esc(p.folder)}</div></td>
    <td>${p.open?'<span class="pill ok">Open in Desktop</span>':'<span class="pill off">Closed</span>'}</td>
    <td style="text-align:right" class="row"><span class="spacer"></span><button class="btn" data-f="${esc(p.path)}">Folder</button>
-   ${p.open?`<button class="btn" data-c="${esc(p.name)}">Save and close</button>`:`<button class="btn primary" data-o="${esc(p.path)}">Open</button>`}</td></tr>`).join("")}</table>`
+   ${p.open?`<button class="btn" data-c="${esc(p.path)}">Save and close</button>`:`<button class="btn primary" data-o="${esc(p.path)}">Open</button>`}</td></tr>`).join("")}</table>`
    :`<div class="card empty">No .pbip projects found in Documents, Desktop, OneDrive or Downloads.<br>Save a report as a Power BI Project (File > Save as > .pbip).</div>`);
   m.querySelectorAll("[data-f]").forEach(b=>b.onclick=()=>call("open_folder",b.dataset.f));
   m.querySelectorAll("[data-o]").forEach(b=>b.onclick=async()=>{busy(b,1);toast("Opening in Power BI Desktop (up to a minute)...");try{toast(await call("open_report",b.dataset.o));reports(m)}finally{busy(b,0)}});

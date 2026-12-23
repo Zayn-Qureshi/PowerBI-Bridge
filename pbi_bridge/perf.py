@@ -10,7 +10,7 @@ from . import desktop
 from . import report as rpt
 from . import slow, tom
 from .report import read_json
-from .server import S, _conn, _project, mcp
+from .server import S, _conn, _conn_to, _open_inst, _open_instance, _project, mcp
 
 LIGHT_TYPES = {"textbox", "shape", "basicShape", "image", "actionButton"}
 
@@ -21,7 +21,7 @@ def _time_visuals(p: rpt.ReportProject, page_ids: list[str]) -> list[dict]:
     """The query of every visual, with the filters that apply to it, timed cold and warm; slowest first. '_query' is
     for _why_slow."""
     from .datacheck import SLICERS, _fields, _filters_of, page_filters, visual_query
-    c = _conn()
+    c = _conn_to(p)
     out: list[dict] = []
     jobs = []
     for pid in page_ids:
@@ -111,7 +111,7 @@ def _model_weight(c: tom.Connection) -> dict:
 
 
 def _model_findings(p: Optional[rpt.ReportProject]) -> list[dict]:
-    c = _conn()
+    c = _conn_to(p) if p else _conn()
     f = []
     w = _model_weight(c)
     info = tom.describe(c, include_expressions=True)
@@ -353,18 +353,18 @@ def _replay(inst: dict, p: rpt.ReportProject, pid: str) -> str:
     (confirmed), so the reload loses nothing."""
     others = [x for x in p._pages_meta().get("pageOrder", []) if x != pid]
     if others:
-        desktop.show_page(p, others[0], inst["report"])
+        desktop.show_page(p, others[0], desktop.ref(inst))
         time.sleep(0.8)
-        desktop.show_page(p, pid, inst["report"])
+        desktop.show_page(p, pid, desktop.ref(inst))
         return "page switch"
     if not desktop.bridge_available(inst["pid"]):
         raise RuntimeError("one-page report and this Desktop cannot reload files: entrance animations cannot be "
                            "replayed (add a second page, or open the report again and watch)")
     st = desktop.app_state(inst["pid"])
     if st is None or st.get("hasUnsavedChanges"):
-        desktop.save(inst["report"], project_dir=str(p.pbip.parent))
+        desktop.save(desktop.ref(inst), project_dir=str(p.pbip.parent))
     try:
-        desktop.reload_files(inst["report"], model=False, wait_canvas=0)
+        desktop.reload_files(desktop.ref(inst), model=False, wait_canvas=0)
     except desktop.DesktopError as e:
         raise RuntimeError("Could not replay the page: Desktop refused to reload the report (this happens after model "
                            "objects were added or removed and saved since it opened). Reopen the report "
@@ -410,15 +410,15 @@ def measure_animation(page: str, visual: Optional[str], seconds: float = 4.0, sl
     - slicer_test: clicks a value in a slicer on the page (this takes the mouse for a moment), checks the visual
       animates to the new data and settles, then clicks again to restore the slicer and checks the restore."""
     p = _project()
-    inst = desktop.find_instance(p.name)
+    inst = _open_inst(p)
     pid = p.resolve_page(page)
     hwnd = inst["hwnd"]
     out: dict[str, Any] = {"visual": visual or "(whole page)", "watchedSeconds": seconds}
     verdict = []
 
-    desktop.show_page(p, pid, inst["report"])
+    desktop.show_page(p, pid, desktop.ref(inst))
     time.sleep(1.0)
-    cv = desktop.canvas(inst["report"])
+    cv = desktop.canvas(desktop.ref(inst))
     rect, _hit = _visual_rect(p, pid, cv, visual)   # positions do not change on replay
     out["replay"] = _replay(inst, p, pid)
     w1 = _watch(rect, hwnd, seconds)
@@ -487,7 +487,7 @@ def measure_animation(page: str, visual: Optional[str], seconds: float = 4.0, sl
 def _slicer_test(p, pid, inst, visual, seconds, verdict, entrance: bool = True) -> dict:
     """Click a slicer value: the visual should animate to the new data and settle; then restore the slicer."""
     from .extra import _visual_files
-    cv = desktop.canvas(inst["report"], focus=True)
+    cv = desktop.canvas(desktop.ref(inst), focus=True)
     pw, ph = p._page_size(pid)
     slicer = None
     for vf in _visual_files(p, pid):
@@ -533,7 +533,7 @@ def _slicer_test(p, pid, inst, visual, seconds, verdict, entrance: bool = True) 
             verdict.append("after the slicer change it never settles")
     finally:
         # restore: click the same value again (toggles it off), then check the selection is gone
-        cv2 = desktop.canvas(inst["report"], focus=True)
+        cv2 = desktop.canvas(desktop.ref(inst), focus=True)
         hit2 = desktop.match_container(cv2, hit["rect"]) or hit
         desktop.click_text_in(hit2["element"], name)
         time.sleep(1.0)
@@ -636,7 +636,7 @@ def performance_audit(page: Optional[str] = None, visual_queries: bool = True, m
                 [x for x in p._pages_meta().get("pageOrder", []) if (p.pages_dir / x / "page.json").is_file()]) if p else []
     if p:
         findings += _page_findings(p, page_ids)
-    if visual_queries and p and (S.conn is not None or desktop.is_open(p.name)):
+    if visual_queries and p and (S.conn is not None or _open_instance(p)):
         try:
             timings = _time_visuals(p, page_ids)
             out["visualQueries"] = timings

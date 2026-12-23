@@ -228,7 +228,7 @@ def run(project=None, instances: Optional[list[dict]] = None, quick: bool = Fals
         else:
           try:
             from . import desktop
-            cv = desktop.canvas(live[0]["report"], focus=False)
+            cv = desktop.canvas(desktop.ref(live[0]), focus=False)
             n = len(cv.get("visuals", []))
             checks.append(_check("Report view", OK if n else WARN,
                                  f"{n} visuals found on the current page of {live[0]['report']}",

@@ -28,7 +28,12 @@ RULES: list[tuple[str, str, str]] = [
     ("NO_DESKTOP", r"Power BI Desktop is not running|No Power BI Desktop report is open", "Open the report: open_report(pbip_path). If that is not possible, the "
      "project's files are still enough for describe_model (tables, columns, measures) and check_report(action='review'), "
      "but say that the numbers are unchecked."),
-    ("MULTIPLE_REPORTS", r"Several reports are open", "Say which one: connect(report='Name')."),
+    ("MULTIPLE_REPORTS", r"Several reports are open", "Say which one: connect(report='Name'). When reports share a name, give the port "
+     "instead (status() lists port and file of each)."),
+    ("STILL_OPENING", r"STILL_OPENING", "Wait until the report shows in Power BI Desktop (up to a minute), then retry."),
+    ("WHICH_REPORT", r"WHICH_REPORT", "Power BI Desktop is busy or shows a dialog: answer it, or wait a little, then retry. If it stays, close the other report "
+     "with the same name."),
+    ("WRONG_REPORT", r"WRONG_REPORT", "Connect to the project's report with that port: connect(report='port'), or set the other project."),
     ("SAVE_FAILED", r"SAVE_FAILED", "A Desktop dialog may be waiting: doctor(windows=True) shows it. Nothing was closed or changed."),
     ("UNSAVED_CHANGES", r"UNSAVED_CHANGES", "Close with save=True (keeps the work), or force=True only if the changes should be thrown away."),
     ("PBIX_FILE", r"This is a \.pbix file", "Save it as a Power BI Project (.pbip) as the message says, then use that file."),

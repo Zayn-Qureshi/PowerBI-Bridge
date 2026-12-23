@@ -152,6 +152,11 @@ and changes nothing, so it can run on GitHub for every pull request. Copy
   many-to-many and two-way links, snowflakes, descriptions repeated in a fact table, facts without a date table and
   tables without a link. With the report open it also finds rows whose key has no match, which show up as (Blank).
   It works on the saved files too, and changes nothing.
+- Fixed: **two open reports with the same name** could be mixed up, so that saving, closing or editing one of them could
+  reach the other. Reports are now told apart by their file. A name that fits two open reports is refused (give the port
+  instead, `status()` lists port and file), and so is an edit when Desktop does not say which file it has open.
+- Fixed: after opening a report, a new report with unsaved work, or one that was still opening, could be closed as a
+  blank window.
 - Fixed: `check_report(action='copilot')` said that a model has no date table when the table was not marked as one and
   not called "Date" or "Calendar".
 

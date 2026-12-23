@@ -153,30 +153,140 @@ def _port_from_files(engine_pid: int) -> Optional[int]:
     return None
 
 
+class UnsureReport(DesktopError):
+    """It cannot be told which Desktop window has the file: nothing may be saved, closed or edited on a guess."""
+
+
+class StillOpening(DesktopError):
+    """Desktop is opening the file right now."""
+
+
+LOADING = ("", "untitled", "(starting)")   # what Desktop's title says until a report has loaded
+ASK_SECONDS = 30.0   # Desktop does not answer for some seconds while it loads or saves, longer on a busy PC
+
+
+def ref(inst: dict) -> str:
+    """Names one Desktop window for the functions here. A report name does not: two open reports can share it."""
+    return f"pid:{inst['pid']}" if inst.get("pid") else str(inst["port"]) if inst.get("port") else inst["report"]
+
+
+def same_file(a, b) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except (OSError, ValueError):   # one is gone, or on a drive that is not there
+        return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def started_with(pid: int) -> Optional[str]:
+    """The file this Desktop was started with (double click, or open_report), from its command line: known from the
+    first moment, long before Desktop answers. It can be out of date (Save as), so it never proves another file."""
+    import psutil
+    try:
+        return next((a for a in psutil.Process(pid).cmdline()[1:] if a.lower().endswith((".pbip", ".pbix"))), None)
+    except (psutil.Error, OSError):
+        return None
+
+
+def open_file(inst: dict, timeout: float = 5.0) -> Optional[str]:
+    """The file this window has open, as Desktop itself says; None when it does not answer or is still loading."""
+    if not bridge_available(inst["pid"]):
+        return None
+    return (app_state(inst["pid"], timeout=timeout) or {}).get("currentFilePath") or None
+
+
+def file_of(inst: dict, timeout: float = 5.0) -> Optional[str]:
+    """open_file, else the file it was started with when the window's title still fits."""
+    path = open_file(inst, timeout)
+    if path:
+        return path
+    start = started_with(inst["pid"])
+    return start if start and Path(start).stem.lower() == inst["report"].lower() else None
+
+
+def instance_for(pbip, wait: float = ASK_SECONDS) -> Optional[dict]:
+    """The Desktop window that has this file open, or None when none has it. Goes by the file, not by the name in the
+    title. Raises StillOpening, or UnsureReport when it cannot be told within `wait` seconds."""
+    if not IS_WIN:
+        return None
+    name, end = Path(pbip).stem.lower(), time.time() + wait
+    while True:
+        silent, could_be = [], []
+        for i in list_instances():
+            fits = i["report"].lower() == name
+            start = started_with(i["pid"])
+            mine = bool(start) and same_file(start, pbip)
+            if fits or mine:
+                could_be.append((i, fits, mine))
+        named = sum(fits for _i, fits, _m in could_be)
+        could_be.sort(key=lambda c: not c[2])   # the likely one first: its answer settles it
+        for n, (i, fits, mine) in enumerate(could_be):
+            # one long question, not several short ones: an answer that comes too late is lost
+            path = open_file(i, max(1.0, (end - time.time()) / (len(could_be) - n)))
+            if path and same_file(path, pbip):
+                return i
+            if not path:
+                silent.append((i, fits, mine, bridge_available(i["pid"])))
+        # a Desktop without the bridge never tells: waiting does not help
+        if not silent or time.time() >= end or all(fits and not pipe for _i, fits, _m, pipe in silent):
+            break
+        time.sleep(1)
+    if not silent:
+        return None
+    sure = [i for i, fits, mine, _p in silent if fits and mine]
+    if len(sure) == 1:
+        return sure[0]
+    if not sure and any(mine and i["report"].lower() in LOADING for i, _f, mine, _p in silent):
+        raise StillOpening(f"STILL_OPENING: Power BI Desktop is still opening {Path(pbip).name}.")
+    if len(silent) == 1 and named == 1 and silent[0][1] and not silent[0][3]:
+        return silent[0][0]   # older Desktop, one report with this name: nothing else to go by
+    raise UnsureReport(f"WHICH_REPORT: cannot tell which Power BI Desktop window has {pbip} open. "
+                       f"Windows that could be it: {_listed([i for i, *_ in silent])}. Nothing was changed.")
+
+
+def need_instance(pbip) -> dict:
+    inst = instance_for(pbip)
+    if inst is None:
+        others = list_instances() or [find_instance()]   # find_instance says that Desktop is not running
+        raise DesktopError(f"No open report matches {str(pbip)!r}. Open: {_listed(others)}")
+    return inst
+
+
+def _listed(inst: list[dict]) -> str:
+    """The open reports for a message; with port and file when names alone do not tell them apart."""
+    names = [i["report"].lower() for i in inst]
+    if len(set(names)) == len(names):
+        return str([i["report"] for i in inst])
+    return "; ".join(f"{i['report']} (port {i['port']}, {file_of(i, 2.0) or 'file unknown'})" for i in inst)
+
+
 def find_instance(report: Optional[str] = None) -> dict:
+    """The window by its ref(), port or report name. A name that fits several windows is refused, never guessed."""
     inst = list_instances()
+    if report and report.startswith("pid:"):
+        for i in inst:
+            if i["pid"] == int(report[4:]):
+                return i
+        raise DesktopError("NOT_CONNECTED: this Power BI Desktop window was closed.")
     if not inst:
         raise DesktopError("Power BI Desktop is not running. Use open_report to open a .pbip file.")
     if report is None:
         if len(inst) == 1:
             return inst[0]
-        raise DesktopError(f"Several reports are open: {[i['report'] for i in inst]}. Say which one.")
-    for i in inst:
-        if i["report"].lower() == report.lower() or (report.isdigit() and i["port"] == int(report)):
-            return i
-    for i in inst:
-        if report.lower() in i["report"].lower():
-            return i
+        raise DesktopError(f"Several reports are open: {_listed(inst)}. Say which one.")
+    want = report.lower()
+    for fits in (lambda i: i["report"].lower() == want, lambda i: want.isdigit() and i["port"] == int(want),
+                 lambda i: want in i["report"].lower()):
+        hits = [i for i in inst if fits(i)]
+        if len(hits) > 1:
+            raise DesktopError(f"Several reports are open that match {report!r}: {_listed(hits)}. Say which one.")
+        if hits:
+            return hits[0]
     raise DesktopError(f"No open report matches {report!r}. Open: {[i['report'] for i in inst]}")
 
 
 def is_open(report_name: str) -> bool:
-    if not IS_WIN:
-        return False
-    try:
-        return any(i["report"].lower() == report_name.lower() for i in list_instances())
-    except Exception:
-        return False
+    """Is a report with this name open? For a project use instance_for: another report can have the same name."""
+    return IS_WIN and any(i["report"].lower() == report_name.lower() for i in list_instances())
 
 
 def _work_area(hwnd: int) -> tuple[int, int, int, int]:
@@ -560,6 +670,15 @@ def _launch(p: Path) -> None:
     os.startfile(str(p))
 
 
+def _opened_it(inst: dict, p: Path, already: set[int]) -> bool:
+    """Is this the window that just opened file p, and not another report with the same name?"""
+    path = open_file(inst, 2.0)
+    if path:
+        return same_file(path, p)
+    start = started_with(inst["pid"])
+    return same_file(start, p) if start else inst["pid"] not in already
+
+
 def open_report(pbip: str, timeout: int = 300) -> dict:
     """Open a report in Desktop behind the user's windows and wait until its canvas shows visuals."""
     _step("opening the report")
@@ -569,10 +688,18 @@ def open_report(pbip: str, timeout: int = 300) -> dict:
         raise DesktopError(f"File not found: {p}")
     if p.suffix.lower() == ".pbix":
         raise DesktopError(PBIX_GUIDE)
+    try:
+        inst = instance_for(p)
+        if inst and inst["port"] and inst["hwnd"]:   # never a second window of the same file
+            return {**inst, "bridge": bridge_available(inst["pid"])}
+        launch = inst is None
+    except StillOpening:
+        launch = False
     name = p.stem
     already = {i["pid"] for i in list_instances()}
     user_win = user32.GetForegroundWindow()   # the window to keep in front while Desktop starts
-    _launch(p)
+    if launch:
+        _launch(p)
     deadline = time.time() + timeout
     guard = None
     try:
@@ -582,7 +709,7 @@ def open_report(pbip: str, timeout: int = 300) -> dict:
                 if guard is None and i["pid"] not in already:
                     # guard from the first moment: the splash screen is what grabs the foreground
                     guard = keep_user_focus(i["pid"], i["hwnd"], user_win=user_win).__enter__()
-                if i["report"].lower() == name.lower() and i["port"] and i["hwnd"]:
+                if i["report"].lower() == name.lower() and i["port"] and i["hwnd"] and _opened_it(i, p, already):
                     if guard is not None:
                         guard.hwnd = i["hwnd"]
                     _show_without_focus(i["hwnd"])
@@ -590,7 +717,7 @@ def open_report(pbip: str, timeout: int = 300) -> dict:
                     ready_by = min(deadline, time.time() + 45)
                     while time.time() < ready_by:
                         try:
-                            if canvas(i["report"]).get("visuals"):
+                            if canvas(ref(i)).get("visuals"):
                                 break
                         except Exception:
                             pass
@@ -656,7 +783,7 @@ def save(report: Optional[str] = None, project_dir: Optional[str] = None, timeou
         return r
     if TOUCH_MODEL is not None:
         TOUCH_MODEL(r)
-    r = {**_save_once(str(r["port"]), project_dir, timeout), "savedTwice": True}
+    r = {**_save_once(ref(r), project_dir, timeout), "savedTwice": True}
     missing = _not_in_files(r)
     if missing:
         r.update(verified=False, notSaved=missing[:20], note="Desktop saved, but its files do not have the latest "
@@ -689,9 +816,9 @@ def _save_once(report: Optional[str], project_dir: Optional[str], timeout: float
     if not inst["hwnd"]:
         raise DesktopError("Window not found.")
     pid, hwnd = inst["pid"], inst["hwnd"]
-    st = app_state(pid)
-    folder = Path(st["currentFilePath"]).parent if st and st.get("currentFilePath") else (Path(project_dir) if project_dir else None)
-    if st and str(st.get("currentFilePath") or "").lower().endswith(".pbix"):
+    path = file_of(inst, 20)   # the folder to watch: this window's own, never one of a report with the same name
+    folder = Path(path).parent if path else (Path(project_dir) if project_dir else None)
+    if path and path.lower().endswith(".pbix"):
         folder = None
     before = _project_mtime(folder) if folder else 0.0
 
@@ -734,7 +861,7 @@ def _save_once(report: Optional[str], project_dir: Optional[str], timeout: float
     if not folder:
         return {**inst, "saved": True, "verified": False, "method": method}
     raise DesktopError(f"SAVE_FAILED: Power BI Desktop did not write {inst['report']} to disk. A dialog may be "
-                       f"waiting: {[w['title'] or w.get('buttons') for w in list_windows(str(inst['port'])) if not w['main']]}. "
+                       f"waiting: {[w['title'] or w.get('buttons') for w in list_windows(ref(inst)) if not w['main']]}. "
                        "Answer it in Desktop, then save again.")
 
 
@@ -791,7 +918,7 @@ def reload_files(report: Optional[str] = None, model: bool = False, wait_canvas:
         ready = False
         while time.time() < end:
             try:
-                if canvas(inst["report"]).get("visuals"):
+                if canvas(ref(inst)).get("visuals"):
                     ready = True
                     break
             except Exception:
@@ -908,6 +1035,20 @@ def _dismiss_dialogs(pid: int, prefer: tuple[str, ...], wait: float = 3.0) -> Op
         time.sleep(0.5)
 
 
+def _end(pid: int) -> None:
+    """End a Desktop process and wait until it is gone: until then it is still listed as an open report, and opening
+    the file again would find the window that is going away."""
+    import psutil
+    try:
+        proc = psutil.Process(pid)
+        proc.kill()
+        proc.wait(timeout=20)
+    except psutil.NoSuchProcess:
+        pass
+    except psutil.TimeoutExpired:
+        raise DesktopError("Power BI Desktop is not ending. Wait a little and try again.") from None
+
+
 def close_report(report: Optional[str] = None, save_first: bool = True, timeout: int = 90, force: bool = False) -> dict:
     """Close Desktop. save_first saves and CONFIRMS the save before closing (a failed save stops the close, so
     nothing is lost). save_first=False refuses when Desktop reports unsaved changes, unless force=True."""
@@ -920,7 +1061,7 @@ def close_report(report: Optional[str] = None, save_first: bool = True, timeout:
         raise DesktopError(f"{inst['report']} has no window yet (still starting?).")
     saved = None
     if save_first:
-        saved = save(inst["report"])
+        saved = save(ref(inst))
         if saved.get("notSaved") and not force:
             raise DesktopError(f"SAVE_FAILED: {inst['report']} was not closed: {saved['note']} {saved['notSaved']}")
     elif not force:
@@ -931,10 +1072,7 @@ def close_report(report: Optional[str] = None, save_first: bool = True, timeout:
     prefer = ("Save",) if save_first else ("Don't save", "Don't Save")
     if force and not save_first and user32.IsHungAppWindow(inst["hwnd"]):
         # a hung Desktop answers no window message or UI call (they would hang too): end it now
-        try:
-            psutil.Process(inst["pid"]).kill()
-        except psutil.NoSuchProcess:
-            pass
+        _end(inst["pid"])
         return {"closed": inst["report"], "saved": False, "dialog": None, "forced": True,
                 "note": "Desktop was not responding, so it was ended (its unsaved changes are lost)."}
     with keep_user_focus(inst["pid"], inst["hwnd"]):
@@ -955,13 +1093,10 @@ def close_report(report: Optional[str] = None, save_first: bool = True, timeout:
                 next_check = time.time() + 5
             time.sleep(1)
     if force:
-        try:
-            psutil.Process(inst["pid"]).kill()
-        except psutil.NoSuchProcess:
-            pass
+        _end(inst["pid"])
         return {"closed": inst["report"], "saved": bool(saved), "dialog": clicked, "forced": True}
     try:
-        waiting = [f"{w['title'] or 'dialog'} {w.get('buttons', [])}" for w in list_windows(str(inst["port"])) if not w["main"]]
+        waiting = [f"{w['title'] or 'dialog'} {w.get('buttons', [])}" for w in list_windows(ref(inst)) if not w["main"]]
     except Exception:
         waiting = []
     raise DesktopError(f"{inst['report']} did not close within {timeout}s. Dialogs open: {waiting or 'none found'}. "
@@ -1102,21 +1237,33 @@ def _desktop_procs() -> list:
     return out
 
 
+def _blank(inst: dict) -> bool:
+    if started_with(inst["pid"]):
+        return False
+    if not bridge_available(inst["pid"]):
+        return True
+    st = app_state(inst["pid"], timeout=5)
+    return st is not None and not st.get("currentFilePath") and not st.get("hasUnsavedChanges")
+
+
 def cleanup_instances(close_untitled: bool = True) -> dict:
-    """Close blank 'Untitled' Desktop windows (without saving) and report duplicate windows of one report."""
+    """Close blank 'Untitled' Desktop windows and report duplicate windows of one report. A window that is opening a
+    file is called 'Untitled' too, and a new report can have work in it: both stay open."""
     _require_win()
     inst = list_instances()
     closed = []
     if close_untitled:
         for i in inst:
-            if i["report"].lower() == "untitled" and i["hwnd"]:
+            if i["report"].lower() == "untitled" and i["hwnd"] and _blank(i):
                 try:
-                    close_report(str(i["port"]) if i["port"] else i["report"], save_first=False, timeout=30, force=True)
+                    close_report(ref(i), save_first=False, timeout=30, force=True)
                     closed.append(i["pid"])
                 except DesktopError:
                     pass
     names = [i["report"].lower() for i in inst if i["pid"] not in closed]
-    dupes = sorted({n for n in names if names.count(n) > 1})
+    twice = [i for i in inst if i["pid"] not in closed and i["report"].lower() not in LOADING and names.count(i["report"].lower()) > 1]
+    files = [(i["report"].lower(), os.path.normcase(os.path.realpath(f)) if (f := file_of(i, 2.0)) else None) for i in twice]
+    dupes = sorted({n for n, f in files if files.count((n, f)) > 1})   # two reports that share a name are no duplicates
     return {"closedUntitled": closed, "duplicates": dupes,
             "open": [{"report": i["report"], "port": i["port"], "pid": i["pid"]} for i in list_instances()]}
 
@@ -1308,7 +1455,7 @@ def show_page(p, page_id: str, report: Optional[str] = None, unfocus: bool = Fal
     """goto_page for a page of project p: also knows which tab it is by position, for when its name does not help."""
     ids = [x for x in p._pages_meta().get("pageOrder", []) if (p.pages_dir / x / "page.json").is_file()]
     place = (ids.index(page_id), len(ids)) if page_id in ids else None
-    return goto_page(report or p.name, p._page_display(page_id), unfocus=unfocus, place=place)
+    return goto_page(report or ref(need_instance(p.pbip)), p._page_display(page_id), unfocus=unfocus, place=place)
 
 
 def _page_tabs(rv, kinds: tuple[str, ...] = ("TabItem",)) -> list:
